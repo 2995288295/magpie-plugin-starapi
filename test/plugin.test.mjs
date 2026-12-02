@@ -1,0 +1,300 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { StarApiPlugin, _internal as I } from "../index.mjs"
+
+test("金额按 quota_per_unit 与 usd_exchange_rate 换算", () => {
+  const status = { quota_per_unit: 500000, quota_display_type: "CNY", usd_exchange_rate: 1 }
+  assert.equal(I.money(500000, status), 1)
+  assert.equal(I.money(24093722, status).toFixed(2), "48.19")
+  // 缺 status 时按 new-api 默认值走
+  assert.equal(I.money(1000000, null), 2)
+})
+
+test("货币符号：CNY 且自定义符号是占位符时用 ¥", () => {
+  assert.equal(I.symbolOf({ quota_display_type: "CNY", custom_currency_symbol: "¤" }), "¥")
+  assert.equal(I.symbolOf({ quota_display_type: "CNY", custom_currency_symbol: "€" }), "€")
+  assert.equal(I.symbolOf({ quota_display_type: "USD" }), "$")
+  assert.equal(I.fmtMoney(48.187444, { quota_display_type: "CNY" }), "¥48.19")
+  assert.equal(I.fmtMoney(607.1, { quota_display_type: "CNY" }), "¥607")
+})
+
+test("打码的 key 一眼认出来", () => {
+  assert.equal(I.looksMasked("yZ9e**********PcR9"), true)
+  assert.equal(I.looksMasked("sk-abcdefghijklmnop"), false)
+  assert.equal(I.looksMasked(""), false)
+})
+
+test("签到状态归类", () => {
+  assert.equal(I.checkinState({ enabled: false }).outcome, "inactive")
+  assert.equal(I.checkinState({ recharged: false }).outcome, "ineligible")
+  assert.equal(I.checkinState({ checked_today: true, days: ["2026-12-01"] }).outcome, "done")
+  // 可以签到：返回 null，交给调用方去 POST
+  assert.equal(I.checkinState({ enabled: true, recharged: true, checked_today: false }), null)
+})
+
+test("签到成功文案带金额与里程碑", () => {
+  assert.equal(
+    I.claimMessage({ cents: 20, milestones: [{ required: 7, cents: 100 }] }),
+    "签到成功，+¥0.20；7 天里程碑 ¥1.00",
+  )
+  assert.equal(I.claimMessage({ cents: 0 }), "签到成功")
+  assert.equal(I.claimMessage({}), "签到成功")
+})
+
+test("下次重置时间是北京时间明天零点", () => {
+  const until = I.nextReset()
+  const d = new Date(until)
+  // 转成北京时间后应当是 00:00:00
+  const cn = new Date(d.getTime() + 8 * 3600 * 1000)
+  assert.equal(cn.getUTCHours(), 0)
+  assert.equal(cn.getUTCMinutes(), 0)
+  assert.ok(d.getTime() > Date.now())
+})
+
+test("config 注册供应商且模型带限制字段", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  const cfg = { provider: {} }
+  await plugin.config(cfg)
+  const p = cfg.provider.starapi
+  assert.equal(p.npm, "@ai-sdk/openai-compatible")
+  assert.equal(p.api, "https://token.stellaisle.com/v1")
+  assert.ok(Object.keys(p.models).length > 0)
+  for (const m of Object.values(p.models)) {
+    assert.equal(m.limit.context, 200000)
+    assert.equal(m.tool_call, true)
+  }
+  // 再调一次不能覆盖已存在的配置
+  const cfg2 = { provider: { starapi: { name: "手工改过" } } }
+  await plugin.config(cfg2)
+  assert.equal(cfg2.provider.starapi.name, "手工改过")
+})
+
+test("站点地址可被选项覆盖", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, { siteUrl: "https://example.test/" })
+  const cfg = {}
+  await plugin.config(cfg)
+  assert.equal(cfg.provider.starapi.api, "https://example.test/v1")
+})
+
+test("loader 没 key 时不返回任何覆盖", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  const out = await plugin.auth.loader(async () => ({ key: "" }))
+  assert.deepEqual(out, {})
+})
+
+test("loader 带上 baseURL/apiKey，401 转成登录失效", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  const out = await plugin.auth.loader(async () => ({ key: "sk-test" }))
+  assert.equal(out.baseURL, "https://token.stellaisle.com/v1")
+  assert.equal(out.apiKey, "sk-test")
+  // fetch 用一个假上游验证：200 原样返回，401 抛出 signIn: expired
+  const realFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response("nope", { status: 401 })
+    await assert.rejects(() => out.fetch("https://x/y", { method: "POST" }), (err) => {
+      assert.equal(err.signIn, "expired")
+      return true
+    })
+    globalThis.fetch = async () => new Response("ok", { status: 200 })
+    const res = await out.fetch("https://x/y", { method: "POST" })
+    assert.equal(await res.text(), "ok")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("只有 API key 的账号：usage 与 checkin 都直说做不到", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  const getAuth = async () => ({ key: "sk-only", metadata: {} })
+  const usage = await plugin.auth.usage(getAuth)
+  assert.ok(usage.error)
+  assert.deepEqual(usage.windows, [])
+  const checkin = await plugin.auth.checkin(getAuth)
+  assert.equal(checkin.outcome, "ineligible")
+})
+
+test("访问令牌被权限拦截时给出可执行的提示", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  const realFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/api/user/checkin")) {
+        return new Response(
+          JSON.stringify({ code: "ACCESS_TOKEN_ROUTE_DENIED", message: "Access tokens with limited permissions cannot call this API", success: false }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        )
+      }
+      throw new Error("unexpected")
+    }
+    const getAuth = async () => ({ key: "sk-x", metadata: { accessToken: "nap_x", uid: "427" } })
+    const out = await plugin.auth.checkin(getAuth)
+    assert.equal(out.outcome, "ineligible")
+    assert.match(out.message, /浏览器登录/)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("签到成功时把 cents 换算成金额并给出 until", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  const state = { month: "2026-12", today: 12, enabled: true, recharged: true, checked_today: false, days: [], daily_cents: 20, milestones: [{ required: 7, cents: 100 }], lifetime_cents: 40 }
+  const realFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname
+      if (path === "/api/user/checkin" && (init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify({ success: true, data: state }), { status: 200, headers: { "content-type": "application/json" } })
+      }
+      if (path === "/api/user/checkin" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ success: true, data: { month: { ...state, checked_today: true, days: [{ date: 12, cents: 20 }] }, cents: 20, milestones: [{ required: 7, cents: 100 }] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      }
+      throw new Error(`unexpected ${path}`)
+    }
+    const getAuth = async () => ({ key: "sk-x", metadata: { cookie: "session=abc", uid: "427" } })
+    const out = await plugin.auth.checkin(getAuth)
+    assert.equal(out.outcome, "claimed")
+    assert.equal(out.credit, 0.2)
+    assert.equal(out.streak, 1)
+    assert.equal(out.message, "签到成功，+¥0.20；7 天里程碑 ¥1.00")
+    assert.ok(out.until)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("已签到当天不重复提交", async () => {
+  const plugin = await StarApiPlugin({ app: {}, magpie: {} }, {})
+  let posted = 0
+  const realFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "POST") posted += 1
+      return new Response(
+        JSON.stringify({ success: true, data: { enabled: true, recharged: true, checked_today: true, days: [{ date: 12, cents: 20 }] } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    const getAuth = async () => ({ key: "sk-x", metadata: { cookie: "session=abc", uid: "427" } })
+    const out = await plugin.auth.checkin(getAuth)
+    assert.equal(out.outcome, "done")
+    assert.equal(posted, 0)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+// 建 key 的完整流程：建 → 取明文 → 真实验一次 → 通就留、不通就删。
+function fakePanel(script) {
+  const calls = []
+  const panel = async (path, opts = {}) => {
+    const method = opts.method ?? "GET"
+    calls.push(`${method} ${path}`)
+    const handler = script[`${method} ${path}`] ?? script[path]
+    if (!handler) throw new Error(`unexpected ${method} ${path}`)
+    return handler(opts)
+  }
+  return { panel, calls }
+}
+
+const ok = (data) => ({ ok: true, status: 200, data, code: "", message: "" })
+
+test("没指定分组时，跟最近用过的那把 key 同分组", async () => {
+  const { panel, calls } = fakePanel({
+    "GET /api/token/": () =>
+      ok({
+        items: [
+          { status: 1, group: "老的", accessed_time: 10 },
+          { status: 1, group: "最近的", accessed_time: 99 },
+          { status: 2, group: "停用的", accessed_time: 100 },
+        ],
+      }),
+    "POST /api/token/": () => ok({ id: 5 }),
+    "POST /api/token/5/key": () => ok({ key: "plainkey" }),
+  })
+  const out = await I.createWorkingKey({
+    panel,
+    baseUrl: "https://x/v1",
+    ua: "t",
+    fetchImpl: async () => new Response("[]", { status: 200 }),
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.group, "最近的")
+  assert.equal(out.key, "sk-plainkey")
+})
+
+test("建完读不回明文时把 key 删掉", async () => {
+  const { panel, calls } = fakePanel({
+    "POST /api/token/": () => ok({ id: 9 }),
+    "POST /api/token/9/key": () => ok({ key: "masked******tail" }),
+    "DELETE /api/token/9": () => ok(null),
+  })
+  const out = await I.createWorkingKey({
+    panel,
+    baseUrl: "https://x/v1",
+    ua: "t",
+    group: "g",
+    fetchImpl: async () => new Response("[]", { status: 200 }),
+  })
+  assert.equal(out.ok, false)
+  assert.match(out.error, /读不回明文/)
+  assert.ok(calls.includes("DELETE /api/token/9"))
+})
+
+test("验 key 撞上租约过期时删 key 并说清原因", async () => {
+  const { panel, calls } = fakePanel({
+    "POST /api/token/": () => ok({ id: 11 }),
+    "POST /api/token/11/key": () => ok({ key: "k11" }),
+    "DELETE /api/token/11": () => ok(null),
+  })
+  const out = await I.createWorkingKey({
+    panel,
+    baseUrl: "https://x/v1",
+    ua: "t",
+    group: "cg_46",
+    probeModel: "gpt-5.6-sol",
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ error: { code: "lease_group_denied", message: "该渠道分组当前不可用" } }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      }),
+  })
+  assert.equal(out.ok, false)
+  assert.match(out.error, /租约已过期/)
+  assert.ok(calls.includes("DELETE /api/token/11"))
+})
+
+test("验 key 通过时不删，返回明文", async () => {
+  const { panel, calls } = fakePanel({
+    "POST /api/token/": () => ok({ id: 12 }),
+    "POST /api/token/12/key": () => ok({ key: "goodkey" }),
+  })
+  let sawAuth = ""
+  const out = await I.createWorkingKey({
+    panel,
+    baseUrl: "https://x/v1",
+    ua: "t",
+    group: "g",
+    probeModel: "some-model",
+    fetchImpl: async (url, init) => {
+      sawAuth = init?.headers?.authorization
+      return new Response(JSON.stringify({ choices: [] }), { status: 200 })
+    },
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.key, "sk-goodkey")
+  assert.equal(sawAuth, "Bearer sk-goodkey")
+  assert.ok(!calls.some((c) => c.startsWith("DELETE")))
+})
+
+test("分组为空的历史里挑不出参考值就直说", async () => {
+  const { panel } = fakePanel({
+    "GET /api/token/": () => ok({ items: [{ status: 1, group: "" }] }),
+  })
+  const out = await I.createWorkingKey({ panel, baseUrl: "https://x/v1", ua: "t" })
+  assert.equal(out.ok, false)
+  assert.match(out.error, /没有可参考的历史分组/)
+})

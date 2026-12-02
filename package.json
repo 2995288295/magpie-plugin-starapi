@@ -1,0 +1,33 @@
+{
+  "name": "magpie-plugin-starapi",
+  "version": "0.1.0",
+  "description": "magpie provider plugin: Star API（飓星API / token.stellaisle.com）中转站，OpenAI 兼容对话、模型自动发现、钱包额度与每日自动签到",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "browser.mjs",
+    "README.md",
+    "icon.svg"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "star-api",
+    "stellaisle",
+    "relay",
+    "checkin",
+    "magpie-plugin"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Star API 飓星",
+    "icon": "https://token.stellaisle.com/logo.svg",
+    "maxConcurrency": 4,
+    "summary": {
+      "en": "Star API (token.stellaisle.com) — new-api panel: chat via OpenAI-compatible /v1, wallet balance, and the daily check-in that unlocks with a top-up.",
+      "zh": "Star API 飓星（token.stellaisle.com）—— new-api 面板：OpenAI 兼容对话、钱包余额，以及需要充值解锁的每日签到。"
+    }
+  }
+}

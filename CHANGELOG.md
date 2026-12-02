@@ -1,0 +1,29 @@
+# Changelog
+
+本项目的版本记录。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+### 待验证
+- 签到成功路径（`POST /api/user/checkin`）需账号当月充值后才能端到端验证
+- 用一把真实可用的 `sk-` key 跑通对话，确认 `model_not_found` 之外的正常链路
+
+## [0.1.0] - 2026-12-02
+
+首个版本。
+
+### 新增
+- `starapi` 供应商，`@ai-sdk/openai-compatible` 协议，对话走 `https://token.stellaisle.com/v1`
+- 浏览器登录：起一次性 Chrome + 手写 CDP，抓会话 Cookie 与 `localStorage.uid`
+- API key 登录：跳过面板，仅对话
+- 自动建 key：`POST /api/token/` 建 → `POST /api/token/{id}/key` 取明文 → 真实请求验证 → 失败即删
+- 额度读取：钱包余额、赠金余额（带到期时间）、累计消费与请求次数
+- 每日签到：未解锁 / 已签到 / 可领取 / 领取成功分别归类，北京时间零点重置
+- 模型自动发现：`/api/user/models` 优先，空则退回 `/api/pricing`
+- 19 个离线单测，覆盖金额换算、签到归类、key 创建与清理
+
+### 已知问题
+- 面板接口返回的 key 全部打码，只能靠 `POST /api/token/{id}/key` 取明文
+- 分组是租约制的：`lease_group_denied`（租约过期）与 `model_not_found`（分组无此模型）只能建完实测
+- `/api/user/models` 对部分账号返回 `data: null`，此时模型清单来自全站 `/api/pricing`，可能偏宽
