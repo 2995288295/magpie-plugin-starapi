@@ -219,7 +219,7 @@ test("没指定分组时，跟最近用过的那把 key 同分组", async () => 
     panel,
     baseUrl: "https://x/v1",
     ua: "t",
-    fetchImpl: async () => new Response("[]", { status: 200 }),
+    fetchImpl: async () => new Response(JSON.stringify({ data: [{ id: "m1" }] }), { status: 200 }),
   })
   assert.equal(out.ok, true)
   assert.equal(out.group, "最近的")
@@ -237,7 +237,7 @@ test("建完读不回明文时把 key 删掉", async () => {
     baseUrl: "https://x/v1",
     ua: "t",
     group: "g",
-    fetchImpl: async () => new Response("[]", { status: 200 }),
+    fetchImpl: async () => new Response(JSON.stringify({ data: [{ id: "m1" }] }), { status: 200 }),
   })
   assert.equal(out.ok, false)
   assert.match(out.error, /读不回明文/)
@@ -378,3 +378,80 @@ test("joinModelId 与 splitModelId 互为逆运算", () => {
   assert.equal(I.splitModelId(I.joinModelId("deepseek-v4-pro", "7")).gid, "7")
   assert.equal(I.splitModelId(I.joinModelId("gpt-6-astra", "enterprise_2")).gid, "enterprise_2")
 })
+
+test("探测分组时每个临时 key 都会被删掉——即使这个分组有模型", async () => {
+  const deleted = []
+  const made = []
+  let n = 0
+  const call = async (path, opts = {}) => {
+    if (path === "/api/token/" && opts.method === "POST") {
+      const id = 100 + ++n
+      made.push({ id, group: opts.body.group })
+      return { ok: true, data: { id } }
+    }
+    if (path.endsWith("/key")) return { ok: true, data: { key: "k".repeat(48) } }
+    if (opts.method === "DELETE") {
+      deleted.push(Number(path.split("/").pop()))
+      return { ok: true, data: null }
+    }
+    return { ok: true, data: null }
+  }
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ data: [{ id: "m1" }, { id: "m2" }] }) })
+
+  const out = await I.scanGroups({
+    baseUrl: "https://x/v1",
+    ua: "ua",
+    gapMs: 0,
+    panelImpl: call,
+    fetchImpl,
+    groups: [
+      { name: "a", ratio: 0.5 },
+      { name: "b", ratio: 1 },
+    ],
+  })
+
+  assert.deepEqual(out.catalog.map((c) => c.name), ["a", "b"])
+  assert.equal(out.catalog[0].models.length, 2)
+  assert.deepEqual(made.map((m) => m.group), ["a", "b"])
+  // 核心：探测完账号里不能留下任何 key
+  assert.deepEqual(deleted.sort(), made.map((m) => m.id).sort())
+});
+
+test("探测时分组没有模型，临时 key 同样会被删掉", async () => {
+  const deleted = []
+  const call = async (path, opts = {}) => {
+    if (path === "/api/token/" && opts.method === "POST") return { ok: true, data: { id: 200 } }
+    if (path.endsWith("/key")) return { ok: true, data: { key: "z".repeat(48) } }
+    if (opts.method === "DELETE") { deleted.push(200); return { ok: true, data: null } }
+    return { ok: true, data: null }
+  }
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ data: [] }) })
+
+  const out = await I.scanGroups({
+    baseUrl: "https://x/v1", ua: "ua", gapMs: 0, panelImpl: call, fetchImpl,
+    groups: [{ name: "dead", ratio: 0.2 }],
+  })
+
+  assert.equal(out.catalog[0].models.length, 0)
+  assert.deepEqual(deleted, [200]);
+});
+
+test("探测的 key 取不回明文时，仍然删掉再报错", async () => {
+  const deleted = []
+  const call = async (path, opts = {}) => {
+    if (path === "/api/token/" && opts.method === "POST") return { ok: true, data: { id: 300 } }
+    if (path.endsWith("/key")) return { ok: true, data: { key: "abcd**********wxyz" } }
+    if (opts.method === "DELETE") { deleted.push(300); return { ok: true, data: null } }
+    return { ok: true, data: null }
+  }
+
+  const out = await I.scanGroups({
+    baseUrl: "https://x/v1", ua: "ua", gapMs: 0, panelImpl: call,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ data: [] }) }),
+    groups: [{ name: "masked", ratio: 1 }],
+  })
+
+  assert.equal(out.catalog.length, 0)
+  assert.equal(out.failed[0].name, "masked")
+  assert.deepEqual(deleted, [300]);
+});

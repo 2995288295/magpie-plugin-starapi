@@ -289,13 +289,27 @@ async function createWorkingKey({ panel, fetchImpl = fetch, baseUrl, ua, group, 
 }
 
 // 用一次真实的最小请求确认 key 能用；403/503 的 code 翻成人话。
+// 验一把 key 能不能用。
+//
+// 默认只查 /v1/models——实测这条路径 0 消耗，所以才敢在探测时反复调。
+// 传了 model 才会发真实对话，那一步是要花钱的（实测 200 token 约 0.001~0.006 元），
+// 所以只留给「明确知道自己在付钱验一次」的场景，探测分组绝不走这条路。
 async function probeKey({ fetchImpl = fetch, baseUrl, ua, key, model }) {
   const target = String(model ?? "").trim()
   if (!target) {
-    // 没有可用模型名时退回 /v1/models，只能验到「key 本身有效」。
-    const res = await fetchImpl(`${baseUrl}/models`, { headers: { authorization: `Bearer ${key}`, "user-agent": ua } })
-    if (res.ok) return { ok: true }
-    return { ok: false, error: `key 验不过（HTTP ${res.status}）：${(await res.text()).slice(0, 160)}` }
+    let res
+    try {
+      res = await fetchImpl(`${baseUrl}/models`, { headers: { authorization: `Bearer ${key}`, "user-agent": ua } })
+    } catch (err) {
+      return { ok: false, error: `连不上 ${baseUrl}：${err?.message ?? err}` }
+    }
+    if (!res.ok) return { ok: false, error: `key 验不过（HTTP ${res.status}）：${(await res.text()).slice(0, 160)}` }
+    const body = await res.json().catch(() => null)
+    const count = Array.isArray(body?.data) ? body.data.length : 0
+    if (count === 0) {
+      return { ok: false, error: "这把 key 所在的分组当前没有可用模型，换一把或换个分组" }
+    }
+    return { ok: true, models: count }
   }
 
   let res
@@ -457,6 +471,65 @@ async function modelsOf(key, fetchImpl, baseUrl, ua) {
   }
 }
 
+// 探测分组：给每个分组建一把临时 key，问 /v1/models，问完立刻删掉。
+//
+// 为什么探测要用 /v1/models 而不是发一句对话：实测过账——
+// 建 key、删 key、查 /v1/models 三项的配额变化精确为 0；
+// 而一次 200 token 的真实对话要 0.0009~0.0059 元（视模型而定）。
+// 所以探测全程不产生费用，探测完账号里也不会多出任何 key。
+async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, ua, onLog, gapMs = 400, panelImpl }) {
+  const log = typeof onLog === "function" ? onLog : () => {}
+  // 注入点：单测要能在不碰真面板的前提下验证「探测完一定删 key」。
+  const call = typeof panelImpl === "function" ? panelImpl : (path, opts) => panel(creds, path, { ...opts, origin })
+  const catalog = []
+  const failed = []
+
+  let first = true
+  for (const g of Array.isArray(groups) ? groups : []) {
+    const name = String(g?.name ?? "").trim()
+    if (!name) continue
+
+    // 分组之间留间隔：连着打会让面板开始回空响应（实测）。
+    if (!first) await new Promise((r) => setTimeout(r, gapMs))
+    first = false
+
+    const made = await call("/api/token/", {
+      method: "POST",
+      body: {
+        name: `magpie probe ${name}`,
+        remain_quota: 0,
+        expired_time: -1,
+        unlimited_quota: true,
+        model_limits_enabled: false,
+        model_limits: "",
+        allow_ips: "",
+        group: name,
+      },
+    })
+    if (!made.ok) {
+      failed.push({ name, why: made.message || `HTTP ${made.status}` })
+      continue
+    }
+
+    const id = made.data?.id
+    try {
+      const reveal = await call(`/api/token/${id}/key`, { method: "POST" })
+      const raw = String(reveal.data?.key ?? "").trim()
+      if (!raw || looksMasked(raw)) {
+        failed.push({ name, why: "面板没有回明文 key" })
+        continue
+      }
+      const models = await modelsOf(withPrefix(raw), fetchImpl, baseUrl, ua)
+      catalog.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), models })
+      log?.(`· ${name} ×${Number(g.ratio ?? 0)}：${models.length} 个模型（探测用的 key 已删）`)
+    } finally {
+      await call(`/api/token/${id}`, { method: "DELETE" })
+    }
+  }
+
+  return { catalog, failed }
+}
+
 async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, onLog }) {
   const log = typeof onLog === "function" ? onLog : () => {}
   const list = Array.isArray(groups) ? groups : []
@@ -553,6 +626,7 @@ export const _internal = {
   joinModelId,
   keyForModel,
   provisionGroups,
+  scanGroups,
   deviceId,
   credsOf,
   panel,
@@ -595,68 +669,106 @@ export const StarApiPlugin = async (input, options = {}) => {
     return { ok: false, error: `这把 key 用不了（HTTP ${res.status}）：${body}` }
   }
 
-  // 浏览器登录成功后收尾：用 Cookie 认账号；没给 key 就自己建一把并验通。
-  async function finishWithBrowser({ cookie, uid, email }, explicitKey, { group, probeModel, provision, log } = {}) {
+  // 浏览器登录成功后收尾，走两段式：
+  //   第一段「探测」——每个分组建一把临时 key 问模型，问完全部删掉，不花钱、不留垃圾；
+  //   第二段「开通」——只为用户选定的分组建 key，并留在账号里真正使用。
+  async function finishWithBrowser({ cookie, uid, email }, explicitKey, { groups, log } = {}) {
     const creds = { cookie, uid }
     const me = await panel(creds, "/api/user/self", { origin })
     if (!me.ok) {
       return { type: "failed", error: `登录态校验失败：${me.message || `HTTP ${me.status}`}` }
     }
     const user = me.data ?? {}
+    const accountId = String(user.email ?? user.username ?? email ?? uid)
 
     let key = String(explicitKey ?? "").trim()
     let group_ = String(user.group ?? "").trim()
-    if (!key) {
-      const made = await createWorkingKey({
-        panel: (path, opts) => panel(creds, path, { ...opts, origin }),
-        baseUrl,
-        ua: UA,
-        group,
-        probeModel,
-      })
-      if (!made.ok) return { type: "failed", error: `没有可用的 key：${made.error}` }
-      key = made.key
-      group_ = made.group
-    }
 
-    // 按分组开通：给每个「真的跑得出模型」的分组各留一把 key。
-    // 这一步会产生真实请求，所以只在用户明确要的时候跑。
-    let groupKeys
-    if (provision) {
-      const mine = await panel(creds, "/api/user/self/groups", { origin })
-      const pool = Object.entries(mine.data ?? {}).map(([name, info]) => ({
-        id: name,
-        name,
-        ratio: Number(info?.ratio ?? 0),
-      }))
-      if (pool.length > 0) {
-        log?.(`开始逐个分组试 key（${pool.length} 个分组）…`)
-        const out = await provisionGroups({
-          creds,
-          origin,
-          fetchImpl: fetch,
-          baseUrl,
-          groups: pool,
-          ua: UA,
-          onLog: log,
-        })
-        groupKeys = out.kept
-        for (const miss of out.skipped) log?.(`· 跳过 ${miss.name}：${miss.why}`)
-        log?.(`可用分组 ${out.kept.length} 个，已为它们各留一把 key`)
-        if (out.kept.length > 0) key = out.kept[0].key
+    if (key) {
+      const ok = await probeKey({ baseUrl, ua: UA, key })
+      if (!ok.ok) return { type: "failed", error: ok.error }
+      return {
+        type: "success",
+        key,
+        accountId,
+        metadata: { cookie, uid: String(user.id ?? uid ?? ""), email: String(user.email ?? ""), group: group_ },
       }
     }
+
+    const mine = await panel(creds, "/api/user/self/groups", { origin })
+    const pool = Object.entries(mine.data ?? {}).map(([name, info]) => ({
+      id: name,
+      name,
+      ratio: Number(info?.ratio ?? 0),
+    }))
+    if (pool.length === 0) return { type: "failed", error: "这个账号读不到分组列表，登录没成功" }
+
+    log?.(`先探测 ${pool.length} 个分组：每个只建一把临时 key 查模型，查完立刻删掉——这一步不产生费用，也不会在你账号里留下 key`)
+
+    const scanned = await scanGroups({
+      creds,
+      origin,
+      fetchImpl: fetch,
+      baseUrl,
+      groups: pool,
+      ua: UA,
+      onLog: log,
+    })
+
+    const healthy = scanned.catalog.filter((c) => c.models.length > 0).sort((a, b) => a.ratio - b.ratio)
+    if (healthy.length === 0) {
+      return {
+        type: "failed",
+        error: `探测了 ${pool.length} 个分组，没有一个组能跑出模型（渠道都挂着）。等站点恢复后再登录。`,
+      }
+    }
+
+    // 用户在弹窗里填了分组名，就只开通这些；没填就替用户挑最便宜的可用分组。
+    const asked = String(groups ?? "")
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const picked = asked.length > 0 ? healthy.filter((c) => asked.includes(c.name)) : [healthy[0]]
+
+    if (asked.length > 0 && picked.length === 0) {
+      return {
+        type: "failed",
+        error: `你填的分组都没模型可用。现在能跑的是：${healthy.map((c) => c.name).join("、")}`,
+      }
+    }
+
+    log?.(`探测完成：${healthy.length} 个分组可用（${healthy.map((c) => `${c.name} ×${c.ratio}`).join("、")}）`)
+    log?.(`接下来只为选中的 ${picked.length} 个分组建 key：${picked.map((c) => c.name).join("、")}`)
+
+    const out = await provisionGroups({
+      creds,
+      origin,
+      fetchImpl: fetch,
+      baseUrl,
+      groups: picked,
+      ua: UA,
+      onLog: log,
+    })
+    if (out.kept.length === 0) {
+      const why = out.skipped.map((s) => `${s.name}：${s.why}`).join("；")
+      return { type: "failed", error: `建 key 全部失败${why ? `（${why}）` : ""}` }
+    }
+
+    key = out.kept[0].key
+    group_ = out.kept[0].name
+    log?.(`已开通 ${out.kept.length} 个分组，共 ${out.kept.reduce((n, k) => n + k.models.length, 0)} 个模型`)
 
     return {
       type: "success",
       key,
-      accountId: String(user.email ?? user.username ?? email ?? uid),
+      accountId,
       metadata: {
         cookie,
         uid: String(user.id ?? uid ?? ""),
-        email: String(user.email ?? user.username ?? email ?? ""),
+        email: String(user.email ?? ""),
         group: group_,
-        ...(groupKeys ? { groupKeys } : {}),
+        groupKeys: out.kept,
+        groupCatalog: healthy.map((c) => ({ name: c.name, ratio: c.ratio, count: c.models.length })),
       },
     }
   }
@@ -687,28 +799,24 @@ export const StarApiPlugin = async (input, options = {}) => {
           },
         },
         {
-          // 浏览器登录：默认不给 key，插件自己建一把并验通；
-          // 分组也能指定，因为「建在哪」决定这把 key 能不能真跑。
+          // 浏览器登录，两段式：
+          //   先在弹窗里点「测试/登录」，插件会用你的 Cookie 探测所有分组；
+          //   探测只建临时 key 查 /v1/models，查完立刻删，不花钱也留不下东西；
+          //   然后按你填的分组名建真正要用的 key。
           type: "api",
-          label: "浏览器登录（额度 · 每日签到 · 自动建 key）",
+          label: "浏览器登录（探测分组 · 额度 · 每日签到 · 自动建 key）",
           prompts: [
             {
               type: "text",
-              key: "group",
-              message: "令牌分组（留空则跟账号里最近用过的那把 key 走同一分组）",
-              placeholder: "例如 gpt 稳定分组",
+              key: "groups",
+              message: "要开通哪些分组？逗号分隔；留空则自动选最便宜的可用分组（探测阶段不花钱，探测完的临时 key 会全部删掉）",
+              placeholder: "例如 enterprise_2,enterprise_5",
             },
             {
               type: "password",
               key: "apiKey",
-              message: "已有 API key（留空则自动新建一把）",
+              message: "已有 API key（填了就用它，跳过探测和建 key）",
               placeholder: "sk-…",
-            },
-            {
-              type: "text",
-              key: "provision",
-              message: "按分组开通？填 all 则为每个可用分组各建一把 key（会多发几十个请求，留空则跳过）",
-              placeholder: "all",
             },
           ],
           async authorize(inputs, ctx) {
@@ -731,12 +839,10 @@ export const StarApiPlugin = async (input, options = {}) => {
             })
             if (!res.ok) return { type: "failed", error: res.error }
 
-            const group = String(inputs?.group ?? "").trim()
-            const provision = /^all$/i.test(String(inputs?.provision ?? "").trim())
             return finishWithBrowser(
               { cookie: res.cookie, uid: res.uid, email: res.email },
               explicit,
-              { group, probeModel: options?.probeModel, provision, log: input?.magpie?.log },
+              { groups: inputs?.groups, log: input?.magpie?.log },
             )
           },
         },
