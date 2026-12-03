@@ -944,3 +944,92 @@ test("同一个模型只列一条，倍率取最低的那组", async () => {
     I.clearMemos()
   }
 });
+
+test("列表会把没开通的分组也扫一遍：探到模型就补建 key 并挂进登录态", async () => {
+  const realFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url)
+    const method = String(init.method || "GET").toUpperCase()
+    calls.push(`${method} ${u.replace(/^https?:\/\/[^/]+/, "")}`)
+    const json = (body) => new Response(JSON.stringify(body), { status: 200 })
+    if (u.includes("/api/user/self/groups")) {
+      return json({
+        success: true,
+        data: {
+          enterprise_2: { desc: "企业稳定特价分组", ratio: 0.18 },
+          gemini: { desc: "gemini 分组", ratio: 0.3 },
+        },
+      })
+    }
+    if (u.includes("/api/pricing")) return json({ data: [] })
+    if (u.match(/\/api\/token\/?$/) && method === "POST") return json({ success: true, data: { id: 900 } })
+    if (u.includes("/api/token/900/key")) return json({ success: true, data: { key: "a".repeat(48) } })
+    if (u.includes("/api/token/900") && method === "DELETE") return json({ success: true })
+    if (u.includes("/api/token/") || u.match(/\/api\/token\/?$/)) return json({ success: true, data: { items: [] } })
+    if (u.includes("/v1/models")) {
+      // 只有 gemini 分组探得出模型
+      return json({ data: [{ id: "gemini-3.1-pro-preview" }] })
+    }
+    return json({ success: true })
+  }
+  try {
+    I.clearMemos()
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    const auth = {
+      key: "sk-a",
+      metadata: {
+        cookie: "session=x",
+        uid: "999",
+        groupKeys: [{ gid: "enterprise_2", name: "enterprise_2", ratio: 0.18, key: "sk-2", models: ["gpt-6.2-astra"] }],
+      },
+    }
+    const out = await plugin.provider.models({}, { auth })
+    assert.ok(calls.some((c) => c.includes("/api/user/self/groups")), "要问过账号能用哪些分组")
+    assert.ok(calls.some((c) => c === "DELETE /api/token/900"), "探测用的临时 key 必须删掉")
+    assert.ok(auth.metadata.groupKeys.some((g) => g.name === "gemini"), "探到模型的分组要补建 key 并挂回登录态")
+    assert.ok("gemini-3.1-pro-preview" in out, "后补的分组模型要出现在列表里")
+  } finally {
+    globalThis.fetch = realFetch
+    I.clearMemos()
+  }
+});
+
+test("expandGroups 打开后按分组展开，同一个模型列出多条", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    const json = (body) => new Response(JSON.stringify(body), { status: 200 })
+    if (u.includes("/api/user/self/groups")) return json({ success: true, data: {} })
+    if (u.includes("/api/pricing")) return json({ data: [] })
+    if (u.includes("/v1/models")) return json({ data: [] })
+    return json({ success: true })
+  }
+  try {
+    I.clearMemos()
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } }, { expandGroups: true })
+    const out = await plugin.provider.models({}, {
+      auth: {
+        key: "sk-a",
+        metadata: {
+          cookie: "session=x",
+          uid: "888",
+          groupKeys: [
+            { gid: "e1", name: "enterprise_1", ratio: 1, key: "sk-1", models: ["gpt-6.2-astra"] },
+            { gid: "e2", name: "enterprise_2", desc: "企业稳定特价分组", ratio: 0.18, key: "sk-2", models: ["gpt-6.2-astra"] },
+          ],
+        },
+      },
+    })
+    const ids = Object.keys(out)
+    assert.equal(ids.length, 2, "两个分组各一条")
+    // id 里带分组说明，loader 才能解析回具体分组
+    assert.ok(ids.some((id) => id.endsWith("企业稳定特价")))
+    const cheap = ids.map((id) => out[id]).sort((a, b) => a.rate - b.rate)[0]
+    assert.equal(cheap.rate, 0.18)
+    assert.equal(cheap.name, "gpt-6.2-astra", "主标题只有模型名")
+  } finally {
+    globalThis.fetch = realFetch
+    I.clearMemos()
+  }
+});

@@ -1029,8 +1029,92 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
   return { kept, skipped }
 }
 
+// 账号能用的全部分组（含站点自己写的中文说明与倍率）。这是「全部分组都跑一遍」的名单来源：
+// 登录时只给当时有模型的几组建了 key，剩下的分组不在这份登录态里，得靠它补上。
+async function authorizedGroups(creds, origin) {
+  const res = await panel(creds, "/api/user/self/groups", { origin })
+  const data = res?.data
+  if (!data || typeof data !== "object") return []
+  return Object.entries(data).map(([name, info]) => ({
+    id: String(info?.id ?? name),
+    gid: String(info?.id ?? name),
+    name,
+    ratio: Number(info?.ratio ?? 0),
+    desc: String(info?.desc ?? "").trim(),
+  }))
+}
+
+// 列模型前把「全部分组」扫一遍：已有 key 的直接用，没 key 的建临时 key 探一次（探完就删），
+// 探出模型的补建长期 key 并挂回登录态。这样某个分组后来补了渠道、或者站点新开了我们有权限的分组，
+// 都能自动出现在列表里，而不必重新登录一次。
+//
+// 为什么要有缓存：这里会真的打站点（每个待探分组 3 个请求），列表是高频调用的，
+// 不缓存就是每次开选择框都把面板打一遍 —— 上一轮 IP 被风控封掉就是这么来的。
+const catalogCache = new Map()
+
+// 站点对高频请求有风控，被封过（403 ip_banned，连 /api/status 都 403）。
+// 一旦探测里看到这个，就停手 30 分钟 —— 继续打只会延长封禁。
+let probeBlockedUntil = 0
+
+async function syncAllGroups({ creds, meta, origin, log, maxProbe = 6, maxAdopt = 2 }) {
+  const uid = String(creds?.uid ?? "")
+  const cached = catalogCache.get(uid)
+  if (cached && Date.now() - cached.at < 600_000) return cached.value
+
+  const known = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
+  let catalog = known.map((g) => ({ ...g, models: g.models ?? [] }))
+  if (!creds?.cookie) return catalog
+
+  try {
+    const groups = await authorizedGroups(creds, origin)
+    if (groups.length === 0) return catalog
+
+    const have = new Set(known.map((g) => String(g.name)))
+    const missing = groups.filter((g) => !have.has(String(g.name)))
+    if (Date.now() < probeBlockedUntil) return catalog
+    // 一次最多探 6 个：剩下的留着下一轮（10 分钟后）。分组特别多的站不该被我们一顿打完。
+    if (missing.length > 0 && missing.length <= maxProbe * 2) {
+      const out = await scanGroups({
+        creds, origin, groups: missing.slice(0, maxProbe), onLog: log,
+        fetchImpl: fetch, baseUrl: apiBaseOf(origin), ua: UA,
+      })
+      if (out.failed.some((f) => /ip_banned|blocked because of suspicious/i.test(String(f.why)))) {
+        probeBlockedUntil = Date.now() + 30 * 60_000
+        log?.("站点风控中（IP 被临时封），30 分钟内不再探测分组")
+      }
+      let adopted = 0
+      for (const hit of out.catalog) {
+        catalog = catalog.filter((g) => String(g.name) !== String(hit.name)).concat([hit])
+        if ((hit.models?.length ?? 0) === 0 || adopted >= maxAdopt) continue
+        // 探出模型了就顺手建一把长期 key，用户下一次就能直接选到它
+        const made = await provisionGroups({
+          creds, origin, groups: [hit], onLog: log,
+          fetchImpl: fetch, baseUrl: apiBaseOf(origin), ua: UA,
+        })
+        const kept = made.kept?.[0]
+        if (!kept?.key) continue
+        adopted += 1
+        catalog = catalog.filter((g) => String(g.name) !== String(kept.name)).concat([kept])
+        const nextKeys = [...(Array.isArray(creds.groupKeys) ? creds.groupKeys : []).filter((g) => String(g.name) !== String(kept.name)), kept]
+        creds.groupKeys = nextKeys
+        // credsOf 返回的是一份新对象，光改它下次就读不到了（下次会再探一遍、再建一把重复的 key）。
+        // 所以顺手写回真正的登录态 metadata。
+        if (meta) meta.groupKeys = nextKeys
+        log?.(`· ${kept.name}：原来没开通，现在有 ${kept.models.length} 个模型，已建好 key`)
+      }
+    }
+  } catch {
+    // 探测失败不影响主流程：退回登录时的快照，列表照常显示
+  }
+
+  catalogCache.set(uid, { at: Date.now(), value: catalog })
+  return catalog
+}
+
 export const _internal = {
   VERSION,
+  syncAllGroups,
+  authorizedGroups,
   memo,
   clearMemos,
   checkinSummary,
@@ -1082,6 +1166,9 @@ export const _internal = {
 export const StarApiPlugin = async (input, options = {}) => {
   const origin = originOf(options)
   const baseUrl = apiBaseOf(options)
+  // 默认一个模型一条（分组留给请求时自动挑）；打开后按分组展开，
+  // 同一个模型在几个分组各列一条，用来比价。
+  const expandGroups = options?.expandGroups === true
 
   // 面板里的 key 永远读不回明文（列表和创建响应都是 yZ9e**********PcR9 这种打码串），
   // 所以插件不建 key、不复用 key，只把用户自己粘进来的那把验一下。
@@ -1535,10 +1622,14 @@ export const StarApiPlugin = async (input, options = {}) => {
 
         // 已按分组开通：每个分组的模型单独列一条，id 带 #分组号，
         // 选哪条就走哪条所属分组的 key。分组名放前面，选择框里自然聚成一块。
-        const groupKeys = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
-        if (groupKeys.length > 0) {
+        const stored = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
+        if (stored.length > 0) {
           const out = {}
           const imageOnly = await imageOnlyModels(origin)
+          // 登录只给「当时有模型」的分组建了 key，别的分组得现扫：站点补了渠道、
+          // 或新开了我们有权限的分组，全靠这一步才能发现。结果 10 分钟一缓存。
+          await syncAllGroups({ creds, meta: auth?.metadata, origin, log: (m) => input?.magpie?.log?.(m) })
+          const groupKeys = Array.isArray(creds.groupKeys) && creds.groupKeys.length ? creds.groupKeys : stored
           // 老登录态里存的 groupKeys 没有 desc。显示时补拉一次分组说明（10 分钟缓存），
           // 免得用户为了看到中文分组名重新登录一遍。
           let descMap = null
@@ -1573,6 +1664,26 @@ export const StarApiPlugin = async (input, options = {}) => {
           // 一个模型只列一条：分组不再塞进 id（magpie 会把 id 当副标题打印，
           // 塞进去名字就重复了）。每条记下倍率最低的那个分组，用来排序和标注；
           // 真正走哪一组留给 loader 在请求时按倍率从低到高依次试。
+          if (expandGroups) {
+            // 按分组展开（opt-in）：同一个模型在几个分组各列一条，用来比价。
+            // id 写成「模型 · 分组说明」才能唯一，也才能被 loader 解析回具体分组。
+            const wide = []
+            for (const g of groupKeys) {
+              const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
+              const ratio = Number(g.ratio ?? 0)
+              for (const model of live.get(g.gid) ?? g.models ?? []) {
+                if (imageOnly?.has(model) || IMAGE_ONLY_FALLBACK.has(model)) continue
+                wide.push({ model, label, ratio })
+              }
+            }
+            wide.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.model.localeCompare(b.model))
+            for (const r of wide) {
+              const id = `${r.model}${LABEL_SEP}${r.label}`
+              out[id] = modelEntry(id, r.model, r.ratio)
+            }
+            if (Object.keys(out).length > 0) return out
+          }
+
           const best = new Map()
           for (const g of groupKeys) {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
