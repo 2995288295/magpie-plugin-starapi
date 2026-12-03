@@ -452,14 +452,14 @@ async function createWorkingKey({ panel, fetchImpl = fetch, baseUrl, ua, group, 
   const revealed = await panel(`/api/token/${id}/key`, { method: "POST" })
   const raw = String(revealed.data?.key ?? "").trim()
   if (!revealed.ok || !raw || looksMasked(raw)) {
-    await panel(`/api/token/${id}`, { method: "DELETE" })
+    await panel(`/api/token/${id}/`, { method: "DELETE" })
     return { ok: false, error: "建 key 成功，但读不回明文（面板可能关了取 key 的接口）" }
   }
 
   const key = withPrefix(raw)
   const probed = await probeKey({ fetchImpl, baseUrl, ua, key, model: probeModel })
   if (!probed.ok) {
-    await panel(`/api/token/${id}`, { method: "DELETE" })
+    await panel(`/api/token/${id}/`, { method: "DELETE" })
     return { ok: false, error: probed.error }
   }
   return { ok: true, key, group: target, id }
@@ -1053,7 +1053,7 @@ async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, u
       catalog.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), desc, models })
       log?.(`· ${name} ×${Number(g.ratio ?? 0)}：${models.length} 个模型（探测用的 key 已删）`)
     } finally {
-      await call(`/api/token/${id}`, { method: "DELETE" })
+      await call(`/api/token/${id}/`, { method: "DELETE" })
     }
   }
 
@@ -1111,7 +1111,7 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
         }
       }
       // 复用不了就删掉重来，避免留着一把不能用的
-      await panel(creds, `/api/token/${id}`, { method: "DELETE", origin })
+      await panel(creds, `/api/token/${id}/`, { method: "DELETE", origin })
       id = undefined
     }
 
@@ -1135,7 +1135,7 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
     const reveal = await panel(creds, `/api/token/${id}/key`, { method: "POST", origin })
     let key = String(reveal.data?.key ?? "").trim()
     if (!key || looksMasked(key)) {
-      await panel(creds, `/api/token/${id}`, { method: "DELETE", origin })
+      await panel(creds, `/api/token/${id}/`, { method: "DELETE", origin })
       skipped.push({ name, why: "面板没有回明文 key" })
       continue
     }
@@ -1143,7 +1143,7 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
 
     const models = await modelsOf(key, fetchImpl, baseUrl, ua)
     if (models.length === 0) {
-      await panel(creds, `/api/token/${id}`, { method: "DELETE", origin })
+      await panel(creds, `/api/token/${id}/`, { method: "DELETE", origin })
       skipped.push({ name, why: "这个分组当前没有可用模型" })
       log(`· ${name}：没有可用模型，已删掉刚建的 key`)
       continue

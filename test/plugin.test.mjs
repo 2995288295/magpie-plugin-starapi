@@ -232,7 +232,7 @@ test("建完读不回明文时把 key 删掉", async () => {
   const { panel, calls } = fakePanel({
     "POST /api/token/": () => ok({ id: 9 }),
     "POST /api/token/9/key": () => ok({ key: "masked******tail" }),
-    "DELETE /api/token/9": () => ok(null),
+    "DELETE /api/token/9/": () => ok(null),
   })
   const out = await I.createWorkingKey({
     panel,
@@ -243,14 +243,14 @@ test("建完读不回明文时把 key 删掉", async () => {
   })
   assert.equal(out.ok, false)
   assert.match(out.error, /读不回明文/)
-  assert.ok(calls.includes("DELETE /api/token/9"))
+  assert.ok(calls.includes("DELETE /api/token/9/"))
 })
 
 test("验 key 撞上租约过期时删 key 并说清原因", async () => {
   const { panel, calls } = fakePanel({
     "POST /api/token/": () => ok({ id: 11 }),
     "POST /api/token/11/key": () => ok({ key: "k11" }),
-    "DELETE /api/token/11": () => ok(null),
+    "DELETE /api/token/11/": () => ok(null),
   })
   const out = await I.createWorkingKey({
     panel,
@@ -266,7 +266,7 @@ test("验 key 撞上租约过期时删 key 并说清原因", async () => {
   })
   assert.equal(out.ok, false)
   assert.match(out.error, /租约已过期/)
-  assert.ok(calls.includes("DELETE /api/token/11"))
+  assert.ok(calls.includes("DELETE /api/token/11/"))
 })
 
 test("验 key 通过时不删，返回明文", async () => {
@@ -393,7 +393,7 @@ test("探测分组时每个临时 key 都会被删掉——即使这个分组有
     }
     if (path.endsWith("/key")) return { ok: true, data: { key: "k".repeat(48) } }
     if (opts.method === "DELETE") {
-      deleted.push(Number(path.split("/").pop()))
+      deleted.push(Number(path.split("/").filter(Boolean).pop()))
       return { ok: true, data: null }
     }
     return { ok: true, data: null }
@@ -570,7 +570,7 @@ test("探测可以并发跑，且每个分组的临时 key 都被删掉", async 
     if (path.endsWith("/key")) return { ok: true, data: { key: "k".repeat(48) } }
     if (opts.method === "DELETE") {
       live -= 1
-      deleted.push(Number(path.split("/").pop()))
+      deleted.push(Number(path.split("/").filter(Boolean).pop()))
       return { ok: true, data: null }
     }
     return { ok: true, data: null }
@@ -989,7 +989,7 @@ test("列表会把没开通的分组也扫一遍：探到模型就补建 key 并
     // 探测走后台，等它跑完再看结果（列模型本身不等，否则选择框会卡住）
     await I.waitProbes()
     assert.ok(calls.some((c) => c.includes("/api/user/self/groups")), "要问过账号能用哪些分组")
-    assert.ok(calls.some((c) => c === "DELETE /api/token/900"), "探测用的临时 key 必须删掉")
+    assert.ok(calls.some((c) => c === "DELETE /api/token/900/"), "探测用的临时 key 必须删掉")
     assert.ok(auth.metadata.groupKeys.some((g) => g.name === "gemini"), "探到模型的分组要补建 key 并挂回登录态")
     // 下一次列模型就该带上它
     const again = await plugin.provider.models({}, { auth })

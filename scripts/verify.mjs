@@ -97,7 +97,7 @@ async function cleanup(creds) {
   const out = []
   for (const k of created.splice(0)) {
     try {
-      const r = await api(`/api/token/${k.id}`, { method: "DELETE", creds })
+      const r = await api(`/api/token/${k.id}/`, { method: "DELETE", creds })
       out.push({ ...k, ok: r.status === 200 })
     } catch (e) {
       out.push({ ...k, ok: false, error: String(e.message ?? e) })
@@ -132,7 +132,7 @@ async function main() {
       const stale = JSON.parse(readFileSync(STATE, "utf8"))
       console.log(`上次残留 ${stale.length} 把临时 key，先删掉`)
       for (const k of stale) {
-        await api(`/api/token/${k.id}`, { method: "DELETE", creds }).catch(() => {})
+        await api(`/api/token/${k.id}/`, { method: "DELETE", creds }).catch(() => {})
         await gap(400)
       }
       rmSync(STATE, { force: true })
