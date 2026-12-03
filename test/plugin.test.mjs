@@ -985,10 +985,14 @@ test("列表会把没开通的分组也扫一遍：探到模型就补建 key 并
       },
     }
     const out = await plugin.provider.models({}, { auth })
+    // 探测走后台，等它跑完再看结果（列模型本身不等，否则选择框会卡住）
+    await I.waitProbes()
     assert.ok(calls.some((c) => c.includes("/api/user/self/groups")), "要问过账号能用哪些分组")
     assert.ok(calls.some((c) => c === "DELETE /api/token/900"), "探测用的临时 key 必须删掉")
     assert.ok(auth.metadata.groupKeys.some((g) => g.name === "gemini"), "探到模型的分组要补建 key 并挂回登录态")
-    assert.ok("gemini-3.1-pro-preview" in out, "后补的分组模型要出现在列表里")
+    // 下一次列模型就该带上它
+    const again = await plugin.provider.models({}, { auth })
+    assert.ok("gemini-3.1-pro-preview" in again, "后补的分组模型要出现在列表里")
   } finally {
     globalThis.fetch = realFetch
     I.clearMemos()

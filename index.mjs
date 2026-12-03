@@ -722,8 +722,11 @@ async function modelsOf(key, fetchImpl, baseUrl, ua) {
 // 否则一次限流就会把整份列表刷空（踩过）。
 async function probeModels(key, fetchImpl, baseUrl, ua) {
   try {
+    // 这个站的 /v1/models 实测会飘：同一把 key 连续请求可能是 1.2s / 17.6s / 30s+。
+    // 查模型列表是「点开选择框」的路径，不能陪着上游卡住，所以给个硬超时。
     const res = await fetchImpl(`${baseUrl}/models`, {
       headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+      signal: AbortSignal.timeout(8_000),
     })
     if (res.status === 401) return { ok: false, dead: true, models: [] }
     if (!res.ok) return { ok: false, dead: false, models: [] }
@@ -1056,37 +1059,60 @@ const catalogCache = new Map()
 // 一旦探测里看到这个，就停手 30 分钟 —— 继续打只会延长封禁。
 let probeBlockedUntil = 0
 
+// 待探分组多时，每轮只探一批，游标往前走，几轮之内覆盖全部。
+const probeCursor = new Map()
+
 async function syncAllGroups({ creds, meta, origin, log, maxProbe = 6, maxAdopt = 2 }) {
   const uid = String(creds?.uid ?? "")
   const cached = catalogCache.get(uid)
   if (cached && Date.now() - cached.at < 600_000) return cached.value
 
   const known = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
-  let catalog = known.map((g) => ({ ...g, models: g.models ?? [] }))
+  const catalog = known.map((g) => ({ ...g, models: g.models ?? [] }))
+  // 先记下来，避免同一批探测被连点几次列表时重复触发
+  catalogCache.set(uid, { at: Date.now(), value: catalog })
   if (!creds?.cookie) return catalog
 
-  try {
-    const groups = await authorizedGroups(creds, origin)
-    if (groups.length === 0) return catalog
+  // 探测放后台跑，不等它：一轮 6 个分组要 20 秒上下，
+  // 列模型是用户点开选择框的那一刻，卡这么久体验就废了。
+  // 探完写回 catalogCache 与登录态，下一次刷新列表就带上了。
+  scheduleProbe({ creds, meta, uid, origin, log, maxProbe, maxAdopt })
+  return catalog
+}
 
-    const have = new Set(known.map((g) => String(g.name)))
-    const missing = groups.filter((g) => !have.has(String(g.name)))
-    if (Date.now() < probeBlockedUntil) return catalog
-    // 一次最多探 6 个：剩下的留着下一轮（10 分钟后）。分组特别多的站不该被我们一顿打完。
-    if (missing.length > 0 && missing.length <= maxProbe * 2) {
+const pendingProbes = new Map()
+
+function scheduleProbe({ creds, meta, uid, origin, log, maxProbe, maxAdopt }) {
+  if (pendingProbes.has(uid)) return
+  if (Date.now() < probeBlockedUntil) return
+  const task = (async () => {
+    try {
+      const groups = await authorizedGroups(creds, origin)
+      if (groups.length === 0) return
+      const known = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
+      const have = new Set(known.map((g) => String(g.name)))
+      const missing = groups.filter((g) => !have.has(String(g.name)))
+      if (missing.length === 0) return
+
+      const start = Number(probeCursor.get(uid) ?? 0) % missing.length
+      const batch = missing.slice(start, start + maxProbe)
+      if (batch.length < maxProbe && missing.length > maxProbe) batch.push(...missing.slice(0, maxProbe - batch.length))
+      probeCursor.set(uid, (start + maxProbe) % missing.length)
+
       const out = await scanGroups({
-        creds, origin, groups: missing.slice(0, maxProbe), onLog: log,
+        creds, origin, groups: batch, onLog: log,
         fetchImpl: fetch, baseUrl: apiBaseOf(origin), ua: UA,
       })
       if (out.failed.some((f) => /ip_banned|blocked because of suspicious/i.test(String(f.why)))) {
         probeBlockedUntil = Date.now() + 30 * 60_000
         log?.("站点风控中（IP 被临时封），30 分钟内不再探测分组")
       }
+
       let adopted = 0
+      let catalog = catalogCache.get(uid)?.value ?? known.map((g) => ({ ...g, models: g.models ?? [] }))
       for (const hit of out.catalog) {
         catalog = catalog.filter((g) => String(g.name) !== String(hit.name)).concat([hit])
         if ((hit.models?.length ?? 0) === 0 || adopted >= maxAdopt) continue
-        // 探出模型了就顺手建一把长期 key，用户下一次就能直接选到它
         const made = await provisionGroups({
           creds, origin, groups: [hit], onLog: log,
           fetchImpl: fetch, baseUrl: apiBaseOf(origin), ua: UA,
@@ -1095,25 +1121,33 @@ async function syncAllGroups({ creds, meta, origin, log, maxProbe = 6, maxAdopt 
         if (!kept?.key) continue
         adopted += 1
         catalog = catalog.filter((g) => String(g.name) !== String(kept.name)).concat([kept])
-        const nextKeys = [...(Array.isArray(creds.groupKeys) ? creds.groupKeys : []).filter((g) => String(g.name) !== String(kept.name)), kept]
+        const nextKeys = [
+          ...(Array.isArray(creds.groupKeys) ? creds.groupKeys : []).filter((g) => String(g.name) !== String(kept.name)),
+          kept,
+        ]
         creds.groupKeys = nextKeys
-        // credsOf 返回的是一份新对象，光改它下次就读不到了（下次会再探一遍、再建一把重复的 key）。
-        // 所以顺手写回真正的登录态 metadata。
         if (meta) meta.groupKeys = nextKeys
         log?.(`· ${kept.name}：原来没开通，现在有 ${kept.models.length} 个模型，已建好 key`)
       }
+      catalogCache.set(uid, { at: Date.now(), value: catalog })
+    } catch {
+      // 探测失败不影响主流程
+    } finally {
+      pendingProbes.delete(uid)
     }
-  } catch {
-    // 探测失败不影响主流程：退回登录时的快照，列表照常显示
-  }
+  })()
+  pendingProbes.set(uid, task)
+}
 
-  catalogCache.set(uid, { at: Date.now(), value: catalog })
-  return catalog
+// 测试与「想立刻看到结果」的调用方用：等后台探测跑完。
+async function waitProbes() {
+  await Promise.all([...pendingProbes.values()])
 }
 
 export const _internal = {
   VERSION,
   syncAllGroups,
+  waitProbes,
   authorizedGroups,
   memo,
   clearMemos,
@@ -1629,7 +1663,10 @@ export const StarApiPlugin = async (input, options = {}) => {
           // 登录只给「当时有模型」的分组建了 key，别的分组得现扫：站点补了渠道、
           // 或新开了我们有权限的分组，全靠这一步才能发现。结果 10 分钟一缓存。
           await syncAllGroups({ creds, meta: auth?.metadata, origin, log: (m) => input?.magpie?.log?.(m) })
-          const groupKeys = Array.isArray(creds.groupKeys) && creds.groupKeys.length ? creds.groupKeys : stored
+          // 后台探测可能刚补进新的分组，以登录态里最新的为准
+          const groupKeys = Array.isArray(auth?.metadata?.groupKeys) && auth.metadata.groupKeys.length
+            ? auth.metadata.groupKeys
+            : stored
           // 老登录态里存的 groupKeys 没有 desc。显示时补拉一次分组说明（10 分钟缓存），
           // 免得用户为了看到中文分组名重新登录一遍。
           let descMap = null
@@ -1639,27 +1676,28 @@ export const StarApiPlugin = async (input, options = {}) => {
           // 顺手把每个分组的模型列表刷一遍（3 路并发）。站点上新模型能自动出现，
           // 死 key 也能当场发现；查不成就退回登录时的快照，绝不让列表变空。
           const live = new Map()
-          for (let i = 0; i < groupKeys.length; i += 3) {
-            const slice = groupKeys.slice(i, i + 3)
-            const got = await Promise.all(slice.map((g) => liveModelsOf(g, origin)))
-            for (let n = 0; n < slice.length; n += 1) {
-              const g = slice[n]
-              const hit = got[n]
-              if (hit?.models?.length) {
-                live.set(g.gid, hit.models)
-                continue
-              }
-              if (!hit?.dead) continue
-              // 这把 key 真的失效了。列表当场把它修好，比让用户点下去撞 401 好。
-              const healed = await healForList(g, creds, origin, (m) => input?.magpie?.log?.(m))
-              if (healed?.models?.length) {
-                live.set(g.gid, healed.models)
-                input?.magpie?.log?.(`${g.name} 的 key 已失效，已自动重建一把，列表照常`)
-              } else {
-                input?.magpie?.log?.(`${g.name} 的 key 已失效，列表沿用上次的，可用 magpie plugin login starapi 重登`)
-              }
+          // 并发刷新所有分组的模型列表，最多等 6 秒：查得慢就先拿快照顶上，
+          // 后台继续刷，刷完进缓存，下一次点开就是现成的（这个站上游慢起来真要 20 秒）。
+          const refreshes = groupKeys.map(async (g) => {
+            const hit = await liveModelsOf(g, origin)
+            if (hit?.models?.length) {
+              live.set(g.gid, hit.models)
+              return
             }
-          }
+            if (!hit?.dead) return
+            // 这把 key 真的失效了。列表当场把它修好，比让用户点下去撞 401 好。
+            const healed = await healForList(g, creds, origin, (m) => input?.magpie?.log?.(m))
+            if (healed?.models?.length) {
+              live.set(g.gid, healed.models)
+              input?.magpie?.log?.(`${g.name} 的 key 已失效，已自动重建一把，列表照常`)
+            } else {
+              input?.magpie?.log?.(`${g.name} 的 key 已失效，列表沿用上次的，可用 magpie plugin login starapi 重登`)
+            }
+          })
+          await Promise.race([
+            Promise.all(refreshes),
+            new Promise((r) => setTimeout(r, 6_000)),
+          ])
 
           // 一个模型只列一条：分组不再塞进 id（magpie 会把 id 当副标题打印，
           // 塞进去名字就重复了）。每条记下倍率最低的那个分组，用来排序和标注；
