@@ -198,7 +198,9 @@ gpt-6.2-astra        0.18×   企业稳定特价
 ## 开发
 
 ```sh
-npm test          # 68 个用例，不需要联网、不碰账号
+npm test          # 69 个用例，不需要联网、不碰账号
+npm run verify:dry  # 只读地检查站点连通性与账号（不建 key、不发对话）
+npm run verify      # 完整端到端验证（会建临时 key，跑完必删）
 ```
 
 > Node 24 下必须带 glob；写 `node --test test/` 会因为 ESM 解析报错，所以 `package.json` 里写成 `node --test test/*.test.mjs`。
