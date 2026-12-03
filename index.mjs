@@ -667,6 +667,59 @@ async function probeModels(key, fetchImpl, baseUrl, ua) {
   }
 }
 
+// 上游报错翻译成人话。
+//
+// 站点全是英文的 new_api_error，用户看到 "No available channel for model X
+// under group Y (distributor)" 只会一头雾水。这里把它翻成「该怎么办」，
+// 认不出来的原样放过 —— 猜错比不猜更烦人。
+function codeOf(text) {
+  const m = /"code"\s*:\s*"([^"]{0,60})"/.exec(String(text ?? ""))
+  return m ? m[1] : ""
+}
+
+function explainUpstream(status, text) {
+  const raw = String(text ?? "")
+  const code = codeOf(raw)
+  const low = raw.toLowerCase()
+
+  if (status === 429 || low.includes("rate limit") || code === "rate_limit_exceeded") {
+    return "调用太快被限流了，等几秒再试"
+  }
+  if (low.includes("lease_group_denied")) {
+    return "这个分组的渠道当前中断了，换个分组试试（分组倍率越低越容易断）"
+  }
+  if (/无权访问\s*[^\s"]+\s*分组/.test(raw)) {
+    const m = /无权访问\s*([^\s"]+)\s*分组/.exec(raw)
+    return `你的账号没有「${m[1]}」分组的权限，去面板开通，或换个分组`
+  }
+  if (code === "model_not_found" || low.includes("no available channel")) {
+    const m = /model\s+([^\s]+)\s+under/i.exec(raw)
+    return `这个分组当前没有${m ? `「${m[1]}」` : "这个模型"}的渠道，换个分组试试`
+  }
+  if (low.includes("invalid token") || low.includes("令牌无效")) {
+    return "这把 API key 无效或已被删除"
+  }
+  if (low.includes("insufficient") || low.includes("额度不足") || low.includes("余额不足") || low.includes("quota is not enough")) {
+    return "余额不够了，去面板充值后再试"
+  }
+  if (low.includes("not supported on the chat completions") || low.includes("image-generation")) {
+    return "这是生图模型，不能用来聊天"
+  }
+  if (status === 402) return "账户余额不足，去面板充值后再试"
+  if (status === 413) return "这次请求太大了（上下文或附件），精简一下再试"
+  if (status >= 500 && !code) return "上游网关出错了，稍后重试"
+  return ""
+}
+
+// 429/5xx 退避多久再试：优先听 Retry-After，没写就等 1 秒，最多 5 秒。
+function retryDelayMs(res) {
+  const raw = Number(res?.headers?.get?.("retry-after"))
+  if (Number.isFinite(raw) && raw > 0) return Math.min(raw * 1000, 5000)
+  return 1000
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
 // 列模型时发现 key 失效：当场重建一把，并把内存里的登录态一起改掉。
 // 不写回 plugin-auth.json —— client.auth.set 是整体替换，写漏一个字段就把登录态弄坏，
 // 为省一次重建冒这个险不值。30 分钟内同一分组只修一次。
@@ -918,6 +971,9 @@ export const _internal = {
   groupIndex,
   annotate,
   groupLabel,
+  explainUpstream,
+  retryDelayMs,
+  codeOf,
   modelIdFor,
   probeModels,
   liveModelsOf,
@@ -1220,7 +1276,34 @@ export const StarApiPlugin = async (input, options = {}) => {
               }
             }
 
-            if (res.status !== 401) return res
+            // 429/5xx：先退避一次再试。中转站被限流是常事，
+            // 一次重试能救掉大部分偶发失败，比让用户看到红字强。
+            if (res.status === 429 || res.status >= 500) {
+              const wait = retryDelayMs(res)
+              await res.body?.cancel?.()
+              input?.magpie?.log?.(`上游返回 HTTP ${res.status}，${wait} 毫秒后重试一次`)
+              await sleep(wait)
+              res = await fetch(request, { ...init, body, headers })
+            }
+
+            // 收尾都要过这一道：失败就把英文翻成人话，别让用户对着 new_api_error 发呆。
+            // 自愈那条路径也要走这里，否则重建 key 之后再撞 503 又是英文。
+            const explainResponse = async (response) => {
+              if (response.status < 400) return response
+              const detail = await response.clone().text()
+              const explained = explainUpstream(response.status, detail)
+              if (!explained) return response
+              input?.magpie?.log?.(`${explained}（上游 HTTP ${response.status}）`)
+              await response.body?.cancel?.()
+              return new Response(
+                JSON.stringify({
+                  error: { message: explained, type: "new_api_error", code: codeOf(detail) || undefined },
+                }),
+                { status: response.status, headers: { "content-type": "application/json" } },
+              )
+            }
+
+            if (res.status !== 401) return explainResponse(res)
 
             // 401：先试自愈，别急着让用户重新登录。
             // 认一下这次用的是哪把 key、对应哪个分组，能重建就重建再重试一次。
@@ -1248,7 +1331,7 @@ export const StarApiPlugin = async (input, options = {}) => {
                 const retry = await fetch(request, { ...init, body, headers: retryHeaders })
                 if (retry.status !== 401) {
                   input?.magpie?.log?.(`key 已失效，已自动为 ${target.name} 重建一把并继续`)
-                  return retry
+                  return explainResponse(retry)
                 }
                 await retry.body?.cancel?.()
               }
@@ -1415,15 +1498,19 @@ export const StarApiPlugin = async (input, options = {}) => {
             }
           }
 
+          const rows = []
           for (const g of groupKeys) {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
             for (const model of live.get(g.gid) ?? g.models ?? []) {
               if (imageOnly?.has(model)) continue
               // 主标题是模型名，副标题（magpie 把 id 当副标题）是「模型 · 分组说明」。
-              const id = modelIdFor(model, label)
-              out[id] = modelEntry(id, model, g.ratio)
+              rows.push({ id: modelIdFor(model, label), model, ratio: Number(g.ratio ?? 0) })
             }
           }
+          // 便宜的排前面：同一个模型会按倍率从低到高连成一片，
+          // 用户第一眼看到的是最划算的那条，而不是 enterprise_1（×1）。
+          rows.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.id.localeCompare(b.id))
+          for (const r of rows) out[r.id] = modelEntry(r.id, r.model, r.ratio)
           if (Object.keys(out).length > 0) return out
         }
 

@@ -7,6 +7,36 @@
 
 （暂无）
 
+## [0.9.0] - 2026-12-03
+
+### Added
+
+- 上游报错翻成中文可执行建议。以前直接透传 `new_api_error`：
+
+  ```json
+  {"error":{"code":"model_not_found","message":"No available channel for model gpt-6.2-astra under group enterprise_2 (distributor)"}}
+  ```
+
+  现在：
+
+  ```json
+  {"error":{"message":"这个分组当前没有「gpt-6.2-astra」的渠道，换个分组试试","code":"model_not_found"}}
+  ```
+
+  覆盖：分组没权限、分组渠道中断（`lease_group_denied`）、分组无该模型渠道、
+  余额不足、生图模型误用、429 限流、5xx。认不出来的原样放过 —— 猜错比不猜更烦人。
+- 429 / 5xx 自动退避重试一次（听 `Retry-After`，没写就等 1 秒，最多 5 秒）。
+  「自愈 key 之后又撞 503」这条路径现在也会翻译，以前直接把英文原样返回。
+
+### Changed
+
+- 模型列表按倍率从低到高排。以前 `enterprise_1`（×1）排最前，用户第一眼看到的是最贵那条；
+  现在 ×0.18 的在最上面。
+
+### Fixed
+
+- 换分组重试时把 401/403 误当成「这组有渠道」（只该在 2xx 时判定）。
+
 ## [0.8.1] - 2026-12-03
 
 ### Changed

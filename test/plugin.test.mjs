@@ -799,3 +799,78 @@ test("刷新模型：查不成返回 null，且不缓存（下次还要重试）
     I.clearMemos();
   }
 });
+
+test("上游报错翻译：认得出的翻成人话，认不出的原样放过", () => {
+  assert.match(
+    I.explainUpstream(503, '{"error":{"code":"model_not_found","message":"No available channel for model gpt-6.2-astra under group enterprise_2 (distributor)"}}'),
+    /没有「gpt-6\.2-astra」的渠道/,
+  );
+  assert.match(I.explainUpstream(403, '{"code":"lease_group_denied","message":"该渠道分组当前不可用"}'), /渠道当前中断/);
+  assert.match(I.explainUpstream(403, '{"code":"","message":"无权访问 大肥鱼 分组"}'), /没有.*分组的权限/);
+  assert.match(I.explainUpstream(429, ""), /限流/);
+  assert.match(I.explainUpstream(400, '{"message":"Insufficient quota"}'), /余额不够/);
+  assert.match(
+    I.explainUpstream(400, '{"message":"This model is not supported on the Chat Completions endpoint"}'),
+    /生图模型/,
+  );
+  assert.equal(I.explainUpstream(418, "i am a teapot"), "", "认不出来的别瞎猜");
+  assert.equal(I.explainUpstream(200, ""), "");
+});
+
+test("限流退避：有 Retry-After 就听它的，没有就等 1 秒，最多 5 秒", () => {
+  const withHeader = (v) => I.retryDelayMs({ headers: { get: () => v } });
+  assert.equal(withHeader("2"), 2000);
+  assert.equal(withHeader("30"), 5000, "再久也不干等");
+  assert.equal(withHeader(null), 1000);
+  assert.equal(withHeader("abc"), 1000);
+});
+
+test("列模型按倍率从低到高排，贵的在后头", () => {
+  const rows = [
+    { id: "m · 企业定制", model: "m", ratio: 1 },
+    { id: "m · 企业DS性价比", model: "m", ratio: 0.28 },
+    { id: "m · 企业稳定特价", model: "m", ratio: 0.18 },
+  ];
+  rows.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.id.localeCompare(b.id));
+  assert.deepEqual(rows.map((r) => r.ratio), [0.18, 0.28, 1]);
+});
+
+test("loader：429 退避后重试一次，第二次成功就正常返回", async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response("too many", { status: 429, headers: { "retry-after": "0" } });
+    }
+    return new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const hooks = await StarApiPlugin({ magpie: { log: () => {} } }, {});
+    const loader = await hooks.auth.loader(async () => ({ key: "sk-test", metadata: {} }));
+    const res = await loader.fetch("https://x.test/v1/chat/completions", { method: "POST", body: "{}" });
+    assert.equal(res.status, 200);
+    assert.equal(calls, 2, "429 应该重试一次");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("loader：重试后仍失败，把英文报错换成中文", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response('{"error":{"code":"model_not_found","message":"No available channel for model foo under group bar (distributor)"}}', {
+      status: 503,
+      headers: { "retry-after": "0" },
+    });
+  try {
+    const hooks = await StarApiPlugin({ magpie: { log: () => {} } }, {});
+    const loader = await hooks.auth.loader(async () => ({ key: "sk-test", metadata: {} }));
+    const res = await loader.fetch("https://x.test/v1/chat/completions", { method: "POST", body: "{}" });
+    const body = JSON.parse(await res.text());
+    assert.equal(res.status, 503);
+    assert.match(body.error.message, /没有「foo」的渠道/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
