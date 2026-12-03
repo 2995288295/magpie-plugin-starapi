@@ -155,18 +155,46 @@ async function panel(creds, path, { method = "GET", body, query, origin = SITE }
   }
 }
 
+// 公共接口（/api/status、/api/pricing、/api/group-plaza）不用登录，
+// 但光是打开一次模型选择框就会被问好几遍。统一缓存住：
+// 站点对密集请求会直接返空 body（今天已经踩过一次），少打几次最实在。
+const memoCache = new Map()
+
+async function memo(key, ttlMs, fn, { emptyTtlMs = 60_000 } = {}) {
+  const hit = memoCache.get(key)
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.value
+  const value = await fn()
+  const empty =
+    value == null ||
+    (Array.isArray(value) && value.length === 0) ||
+    (value instanceof Set && value.size === 0)
+  // 拿空了只缓存一分钟：可能只是被限流或站点抖动，别让一次失败挂五分钟
+  memoCache.set(key, { at: Date.now(), value, ttl: empty ? emptyTtlMs : ttlMs })
+  return value
+}
+
+function clearMemos() {
+  memoCache.clear()
+}
+
 async function publicStatus(origin) {
-  try {
-    const res = await fetch(`${origin}/api/status`, { headers: { "user-agent": UA } })
-    if (!res.ok) return null
-    return (await res.json())?.data ?? null
-  } catch {
-    return null
-  }
+  return memo(`status:${origin}`, 300_000, async () => {
+    try {
+      const res = await fetch(`${origin}/api/status`, { headers: { "user-agent": UA } })
+      if (!res.ok) return null
+      return (await res.json())?.data ?? null
+    } catch {
+      return null
+    }
+  })
 }
 
 // 公开的模型广场：拿不到账号级清单时用它兜底。
 async function publicModels(origin) {
+  return memo(`models:${origin}`, 300_000, () => readPublicModels(origin))
+}
+
+async function readPublicModels(origin) {
   try {
     const res = await fetch(`${origin}/api/pricing`, { headers: { "user-agent": UA } })
     if (!res.ok) return []
@@ -192,25 +220,26 @@ async function publicModels(origin) {
 // 所以列模型时要把它们剔掉——列出来只会让人点出一个错。
 //
 // /api/pricing 公共可读且免费，缓存 10 分钟，避免每次列模型都多打一次请求。
-let imageOnlyCache = { at: 0, set: null }
 async function imageOnlyModels(origin) {
-  if (imageOnlyCache.set && Date.now() - imageOnlyCache.at < 600_000) return imageOnlyCache.set
+  return memo(`imageOnly:${origin}`, 600_000, () => readImageOnly(origin))
+}
+
+async function readImageOnly(origin) {
   try {
     const res = await fetch(`${origin}/api/pricing`, { headers: { "user-agent": UA } })
-    if (!res.ok) return imageOnlyCache.set
+    if (!res.ok) return null
     const rows = (await res.json())?.data
-    if (!Array.isArray(rows)) return imageOnlyCache.set
+    if (!Array.isArray(rows)) return null
     const set = new Set(
       rows
         .filter((r) => Array.isArray(r?.supported_endpoint_types) && r.supported_endpoint_types.includes("image-generation"))
         .map((r) => String(r.model_name ?? ""))
         .filter(Boolean),
     )
-    imageOnlyCache = { at: Date.now(), set }
     return set
   } catch {
     // 拿不到就不过滤——宁可多列，也不要凭猜测删掉用户能用的模型
-    return imageOnlyCache.set
+    return null
   }
 }
 
@@ -238,6 +267,34 @@ function fmtMoney(value, status) {
 
 // 面板里的 key 不带 sk- 前缀
 
+// 签到进度压成一句话：本月签了几天、一共领了多少、离下一个里程碑还差几天。
+// 面板返回的 days / lifetime_cents / milestones 一直有用，以前只显示了一句「已签到」。
+function checkinSummary(data) {
+  const d = data ?? {}
+  const days = Array.isArray(d.days) ? d.days : []
+  const count = days.length
+  const lifetime = Number(d.lifetime_cents ?? 0) / 100
+
+  const parts = []
+  if (count > 0) parts.push(`本月 ${count} 天`)
+  if (lifetime > 0) parts.push(`累计 ¥${lifetime.toFixed(2)}`)
+
+  const next = (Array.isArray(d.milestones) ? d.milestones : [])
+    .map((m) => ({ days: Number(m?.days ?? m?.required ?? 0), cents: Number(m?.cents ?? 0), awarded: Number(m?.awarded_at) }))
+    .filter((m) => m.days > 0 && !m.awarded)
+    .sort((a, b) => a.days - b.days)[0]
+
+  if (next) {
+    const left = next.days - count
+    const reward = `¥${(next.cents / 100).toFixed(2)}`
+    parts.push(left > 0 ? `再签 ${left} 天到 ${reward}` : `${next.days} 天里程碑待领 ${reward}`)
+  } else if (count > 0) {
+    parts.push("里程碑已全部领完")
+  }
+
+  return parts.join(" · ")
+}
+
 // 签到状态 → magpie 的 outcome（claimed/done/ineligible/inactive/captcha/failed）
 function checkinState(data) {
   const d = data ?? {}
@@ -246,7 +303,10 @@ function checkinState(data) {
   if (d.recharged === false) {
     return { outcome: "ineligible", message: "本月还没充值过，签到未解锁（充值任意金额即可）" }
   }
-  if (d.checked_today === true) return { outcome: "done", message: `今天已签到，本月 ${days.length} 天` }
+  if (d.checked_today === true) {
+    const detail = checkinSummary(d)
+    return { outcome: "done", message: detail ? `今天已签到 · ${detail}` : `今天已签到，本月 ${days.length} 天` }
+  }
   return null
 }
 
@@ -384,6 +444,10 @@ async function probeKey({ fetchImpl = fetch, baseUrl, ua, key, model }) {
 // 这是唯一能拿到「分组 → 模型 → 倍率」三者的接口——/api/user/self/groups 只有名字和倍率，
 // /api/models 只有 分组id → 模型，两边对不上号。
 async function fetchPlaza(origin) {
+  return memo(`plaza:${origin}`, 300_000, () => readPlaza(origin))
+}
+
+async function readPlaza(origin) {
   try {
     const res = await fetch(`${origin}/api/group-plaza`)
     if (!res.ok) return []
@@ -701,6 +765,9 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
 
 export const _internal = {
   VERSION,
+  memo,
+  clearMemos,
+  checkinSummary,
   modelEntry,
   fetchPlaza,
   groupIndex,
@@ -1077,11 +1144,14 @@ export const StarApiPlugin = async (input, options = {}) => {
         // 签到状态单独一条：已签到 / 待签到 / 未解锁 / 关闭
         const ci = checkin?.ok ? checkin.data : null
         if (ci) {
+          const detail = checkinSummary(ci)
           let display
           if (ci.enabled === false) display = "站点已关闭签到"
-          else if (ci.checked_today) display = `今日已签到${Number(ci.daily_cents ?? 0) > 0 ? ` · +${fmtMoney(Number(ci.daily_cents) / 100, status)}` : ""}`
-          else if (ci.recharged === false) display = "本月未充值，签到未解锁"
-          else display = "今日待签到"
+          else if (ci.checked_today) {
+            const gain = Number(ci.daily_cents ?? 0) > 0 ? `+${fmtMoney(Number(ci.daily_cents) / 100, status)}` : ""
+            display = [`今日已签到${gain ? ` · ${gain}` : ""}`, detail].filter(Boolean).join(" · ")
+          } else if (ci.recharged === false) display = ["本月未充值，签到未解锁", detail].filter(Boolean).join(" · ")
+          else display = ["今日待签到", detail].filter(Boolean).join(" · ")
           windows.push({ name: "每日签到", display, aside: true })
         }
 

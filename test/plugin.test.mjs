@@ -621,3 +621,66 @@ test("插件上报的版本号与 package.json 一致", async () => {
   assert.match(mod._internal.VERSION, /^\d+\.\d+\.\d+/);
   assert.equal(mod._internal.VERSION, pkg.version, "index.mjs 的 VERSION 必须跟 package.json 同步");
 });
+
+test("签到进度：本月天数、累计收益、下一个里程碑", () => {
+  const s = I.checkinSummary({
+    days: [{ date: "2026-12-01", cents: 20 }, { date: "2026-12-02", cents: 20 }],
+    lifetime_cents: 129,
+    milestones: [
+      { days: 30, cents: 500, awarded_at: 0 },
+      { days: 7, cents: 100, awarded_at: 0 },
+    ],
+  });
+  assert.equal(s, "本月 2 天 · 累计 ¥1.29 · 再签 5 天到 ¥1.00");
+});
+
+test("签到进度：已领的里程碑不再提", () => {
+  const s = I.checkinSummary({
+    days: new Array(7).fill(0).map((_, i) => ({ date: `2026-12-0${i + 1}`, cents: 20 })),
+    lifetime_cents: 100,
+    milestones: [
+      { days: 7, cents: 100, awarded_at: 1733000000 },
+      { days: 14, cents: 300, awarded_at: 0 },
+    ],
+  });
+  assert.equal(s, "本月 7 天 · 累计 ¥1.00 · 再签 7 天到 ¥3.00");
+});
+
+test("签到进度：里程碑全领完时说清楚，不编数字", () => {
+  const s = I.checkinSummary({
+    days: new Array(30).fill(0).map((_, i) => ({ date: `d${i}`, cents: 20 })),
+    lifetime_cents: 900,
+    milestones: [
+      { days: 7, cents: 100, awarded_at: 1 },
+      { days: 30, cents: 500, awarded_at: 2 },
+    ],
+  });
+  assert.equal(s, "本月 30 天 · 累计 ¥9.00 · 里程碑已全部领完");
+});
+
+test("签到进度：没有数据时不硬凑一句话", () => {
+  assert.equal(I.checkinSummary({}), "");
+});
+
+test("公共接口缓存：TTL 内命中缓存，过期后重新请求", async () => {
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return { ok: true, json: async () => ({ data: [{ model_name: "m1", supported_endpoint_types: ["openai"] }] }) };
+  };
+  try {
+    I.clearMemos();
+    const a = await I.publicModels("https://cache.test");
+    const b = await I.publicModels("https://cache.test");
+    assert.deepEqual(a, ["m1"]);
+    assert.deepEqual(b, ["m1"]);
+    assert.equal(calls.length, 1, "两次调用只该打一次接口");
+    I.clearMemos();
+    await I.publicModels("https://cache.test");
+    assert.equal(calls.length, 2, "清掉缓存后应该重新请求");
+  } finally {
+    globalThis.fetch = realFetch;
+    I.clearMemos();
+  }
+});

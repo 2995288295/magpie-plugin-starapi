@@ -159,7 +159,7 @@ magpie plugin login starapi
 | `config` | 注册 `starapi` 供应商，`npm: @ai-sdk/openai-compatible`，先放 10 个常见模型占位 |
 | `auth.methods` | 上面两种；浏览器登录成功后统一校验 `/api/user/self`，再走探测 → 开通两段 |
 | `auth.loader` | 只回 `baseURL` / `apiKey`，请求原样透传；上游 401 才抛 `signIn: "expired"` |
-| `auth.usage` | 钱包余额（`quota ÷ quota_per_unit`）、赠金余额（带到期时间）、累计消费 + 请求数 |
+| `auth.usage` | 钱包余额（`quota ÷ quota_per_unit`）、赠金余额（带到期时间）、累计消费 + 请求数、签到进度（本月几天 · 累计多少 · 下一个里程碑差几天） |
 | `auth.checkin` | `GET /api/user/checkin` 看状态 → 未签到且已解锁才 `POST` |
 | `provider.models` | 有分组 key 时按分组列模型；否则先问 `/api/user/models`，空则退回 `/api/pricing` |
 
@@ -226,10 +226,14 @@ deepseek-flash#g:enterprise_5 → 200，实际模型 deepseek-flash
 ## 开发
 
 ```sh
-node --test "test/*.test.mjs"     # 19 个用例，不需要联网、不碰账号
+npm test          # 44 个用例，不需要联网、不碰账号
 ```
 
-> Node 24 下必须带 glob；写 `node --test test/` 会因为 ESM 解析报错。
+> Node 24 下必须带 glob；写 `node --test test/` 会因为 ESM 解析报错，所以 `package.json` 里写成 `node --test test/*.test.mjs`。
+
+push 与 PR 会自动在 Node 20 / 22 / 24 上跑一遍（`.github/workflows/test.yml`）。
+
+公共接口（`/api/status`、`/api/pricing`、`/api/group-plaza`）都过了 5 分钟内存缓存：开一次模型选择框会连着问好几遍，站点对密集请求会直接返空 body。缓存到空值时只记 60 秒。
 
 `_internal` 里放可单测的纯函数：金额换算、货币符号、打码识别、签到状态归类、文案拼装、北京时间零点重置，以及 `createWorkingKey` / `probeKey`（依赖通过参数注入，测试用假 panel 与假 fetch）。
 
