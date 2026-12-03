@@ -686,15 +686,16 @@ test("公共接口缓存：TTL 内命中缓存，过期后重新请求", async (
 });
 
 test("分组标签：优先用站点写的中文说明，没有才退回名字", () => {
-  assert.equal(I.groupLabel({ name: "enterprise_2", desc: "企业稳定特价分组" }), "企业稳定特价分组");
+  assert.equal(I.groupLabel({ name: "enterprise_2", desc: "企业稳定特价分组" }), "企业稳定特价");
   assert.equal(I.groupLabel({ name: "gpt-plus", desc: "" }), "gpt-plus");
-  assert.equal(I.groupLabel({ name: "gpt-plus" }), "gpt-plus");
+  assert.equal(I.groupLabel({ name: "生图分组" }), "生图");
 });
 
-test("分组标签：压掉换行和多余空格，太长就截断", () => {
-  assert.equal(I.groupLabel({ name: "x", desc: " 不降智，  全量旗舰算力；\n纯 Pro 专属资源池 " }), "不降智， 全量旗舰算力； 纯 Pro 专属资源池");
+test("分组标签：长句只留第一段，太长再截断", () => {
+  assert.equal(I.groupLabel({ name: "x", desc: "plus号池，价格便宜，但是容易拉闸、不稳定" }), "plus号池");
+  assert.equal(I.groupLabel({ name: "x", desc: "team，pro池混合，价格实惠" }), "team");
   const long = I.groupLabel({ name: "x", desc: "a".repeat(40) });
-  assert.equal(long.length, 25, "截到 24 个字符再加省略号");
+  assert.equal(long.length, 17, "截到 16 个字符再加省略号");
   assert.ok(long.endsWith("…"));
 });
 
@@ -706,7 +707,7 @@ test("模型条目：倍率走 rate 字段，0 和 NaN 不写", () => {
 });
 
 test("模型 id 用可读的「模型 · 分组说明」，不再带 #g: 后缀", () => {
-  assert.equal(I.modelIdFor("gpt-6.2-astra", "企业稳定特价分组"), "gpt-6.2-astra · 企业稳定特价分组");
+  assert.equal(I.modelIdFor("gpt-6.2-astra", "企业稳定特价"), "gpt-6.2-astra · 企业稳定特价");
   assert.equal(I.modelIdFor("gpt-6.2-astra", ""), "gpt-6.2-astra");
 });
 
@@ -716,7 +717,8 @@ test("路由能从句子里拆回模型名与分组，长说明优先", () => {
     { gid: "enterprise_1", name: "enterprise_1", desc: "企业稳定", models: ["gpt-6.2-astra"] },
   ];
   const map = I.labelMapOf(keys, null);
-  assert.deepEqual(I.parseModelId("gpt-6.2-astra · 企业稳定特价分组", map), { model: "gpt-6.2-astra", gid: "enterprise_2" });
+  // labelMapOf 会用 groupLabel 压缩说明，所以这里的说明字是「企业稳定特价」与「企业稳定」
+  assert.deepEqual(I.parseModelId("gpt-6.2-astra · 企业稳定特价", map), { model: "gpt-6.2-astra", gid: "enterprise_2" });
   assert.deepEqual(I.parseModelId("gpt-6.2-astra · 企业稳定", map), { model: "gpt-6.2-astra", gid: "enterprise_1" });
 });
 

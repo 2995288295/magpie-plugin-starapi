@@ -64,8 +64,16 @@ function modelEntry(id, name, rate) {
 // 站点自己写得很直白，直接拿来当标签；没有 desc 才退回名字。
 function groupLabel(g) {
   const desc = String(g?.desc ?? "").replace(/\s+/g, " ").trim()
-  const label = desc || String(g?.name ?? "").trim()
-  return label.length > 24 ? `${label.slice(0, 24)}…` : label
+  let label = desc || String(g?.name ?? "").trim()
+  // 说明是一整句时只留第一段：「plus号池，价格便宜，但是容易拉闸」→「plus号池」。
+  // 副标题要能一行读完，长句留给 README。
+  if (desc) {
+    const head = label.split(/[，。；,;]/)[0].trim()
+    if (head.length >= 3) label = head
+  }
+  // 供应商本身就叫 Star API，「分组」二字没有信息量，去掉省地方。
+  label = label.replace(/分组$/, "").trim()
+  return label.length > 16 ? `${label.slice(0, 16)}…` : label
 }
 
 // 稳定的设备指纹：面板的 X-Device-Id 只是让风控别把每个请求当成新设备。
@@ -1315,9 +1323,9 @@ export const StarApiPlugin = async (input, options = {}) => {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
             for (const model of g.models ?? []) {
               if (imageOnly?.has(model)) continue
-              // id 就是显示名：magpie 会把它当副标题，所以这里不放 #g: 这种路由后缀。
+              // 主标题是模型名，副标题（magpie 把 id 当副标题）是「模型 · 分组说明」。
               const id = modelIdFor(model, label)
-              out[id] = modelEntry(id, id, g.ratio)
+              out[id] = modelEntry(id, model, g.ratio)
             }
           }
           if (Object.keys(out).length > 0) return out
