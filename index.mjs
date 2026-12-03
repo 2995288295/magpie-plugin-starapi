@@ -806,6 +806,12 @@ const HEALTH_KEEP = 6 * 60 * 60_000
 // 存在 cache 里而不是配置里：这是「最近跑通没」的临时判断，丢了最多是排序差一点，
 // 不值得写进登录态；但也不能只放内存——喜鹊重启一次就全忘了。
 const HEALTH_FILE = join(homedir(), ".cache", "magpie-plugin-starapi", "health.json")
+// 进程退出前把没落盘的排序记录写掉：一次性脚本跑完就退，等不到防抖。
+process.once("exit", () => {
+  try {
+    if (healthSaveTimer) saveHealth()
+  } catch {}
+})
 let healthLoaded = false
 let healthSaveTimer = null
 
@@ -828,6 +834,10 @@ function loadHealth() {
 }
 
 function saveHealth() {
+  if (healthSaveTimer) {
+    clearTimeout(healthSaveTimer)
+    healthSaveTimer = null
+  }
   if (process.env.STARAPI_NO_HEALTH_CACHE) return
   try {
     mkdirSync(dirname(HEALTH_FILE), { recursive: true })
@@ -864,7 +874,7 @@ function noteModelHealth(uid, model, ok) {
     healthSaveTimer = setTimeout(() => {
       healthSaveTimer = null
       saveHealth()
-    }, 2_000)
+    }, 500)
     healthSaveTimer.unref?.()
   }
 }
@@ -940,9 +950,39 @@ function healKeyId(uid, gid) {
   return `${uid}::${gid}`
 }
 
+const HEALED_FILE = join(homedir(), ".cache", "magpie-plugin-starapi", "keys.json")
+let healedDisk = null
+
+function loadHealedKeys() {
+  if (healedDisk) return healedDisk
+  healedDisk = {}
+  try {
+    const raw = JSON.parse(readFileSync(HEALED_FILE, "utf8"))
+    const now = Date.now()
+    for (const [k, v] of Object.entries(raw ?? {})) {
+      if (v?.key && Number(v?.at ?? 0) > now - 24 * 60 * 60_000) healedDisk[k] = v
+    }
+  } catch {}
+  return healedDisk
+}
+
+function saveHealedKey(uid, gid, key) {
+  if (process.env.STARAPI_NO_HEALTH_CACHE) return
+  const all = loadHealedKeys()
+  all[`${String(uid)}:${String(gid)}`] = { key, at: Date.now() }
+  try {
+    mkdirSync(dirname(HEALED_FILE), { recursive: true })
+    writeFileSync(HEALED_FILE, JSON.stringify(all))
+  } catch {}
+}
+
+function diskHeal(uid, gid) {
+  return loadHealedKeys()[`${String(uid)}:${String(gid)}`]?.key ?? null
+}
+
 function cachedHeal(uid, gid) {
   const hit = healedKeys.get(healKeyId(uid, gid))
-  if (!hit) return null
+  if (!hit) return diskHeal(uid, gid)
   if (Date.now() - hit.at > 30 * 60_000) { // 半小时后重新验一次
     healedKeys.delete(healKeyId(uid, gid))
     return null
@@ -1594,6 +1634,7 @@ export const StarApiPlugin = async (input, options = {}) => {
                     fetchImpl: fetch, baseUrl, ua: UA, onLog: input?.magpie?.log,
                   })
                   healKey = fixed.ok ? fixed.key : null
+                  if (fixed.ok) saveHealedKey(creds.uid, g.gid, fixed.key)
                   if (!fixed.ok) input?.magpie?.log?.(`key 失效且无法自动重建：${fixed.reason}`)
                 }
                 if (healKey) {

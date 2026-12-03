@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+process.env.STARAPI_NO_HEALTH_CACHE = "1";
 import test from "node:test"
 import assert from "node:assert/strict"
 
