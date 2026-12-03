@@ -298,3 +298,53 @@ test("分组为空的历史里挑不出参考值就直说", async () => {
   assert.equal(out.ok, false)
   assert.match(out.error, /没有可参考的历史分组/)
 })
+
+// 分组倍率标注：/api/group-plaza 是唯一能拿到「分组 → 模型 → 倍率」三者的接口。
+test("只有一个分组时标出分组名与倍率", () => {
+  assert.equal(I.annotate("deepseek-v4-pro", [{ name: "大肥鱼", ratio: 0.125 }]), "deepseek-v4-pro · 大肥鱼 ×0.125")
+})
+
+test("横跨多分组时只留组数与最低倍率，不铺开", () => {
+  const gs = [
+    { name: "不降智高缓", ratio: 0.075 },
+    { name: "认证供应商sjA002", ratio: 0.18 },
+    { name: "GPT Ultra Fast", ratio: 0.25 },
+    { name: "自建号池分组cy001", ratio: 0.225 },
+  ]
+  const out = I.annotate("gpt-6-astra", gs)
+  assert.equal(out, "gpt-6-astra · 4组 最低×0.075")
+  // 14 个分组也不能把名字撑长
+  const many = Array.from({ length: 14 }, (_, i) => ({ name: `g${i}`, ratio: 0.1 + i * 0.01 }))
+  assert.ok(I.annotate("gpt-6-astra", many).length < 40)
+})
+
+test("没有分组的模型保持原名", () => {
+  assert.equal(I.annotate("gpt-3.5-turbo", []), "gpt-3.5-turbo")
+  assert.equal(I.annotate("gpt-3.5-turbo", undefined), "gpt-3.5-turbo")
+})
+
+test("倍率去掉多余的零", () => {
+  assert.equal(I.trimRatio(0.075), "0.075")
+  assert.equal(I.trimRatio(0.45), "0.45")
+  assert.equal(I.trimRatio(1), "1")
+  assert.equal(I.trimRatio(0.1), "0.1")
+})
+
+test("倍率为 0 或非数字时只标分组名，不编造倍率", () => {
+  assert.equal(I.annotate("m", [{ name: "免费组", ratio: 0 }]), "m · 免费组")
+  assert.equal(I.annotate("m", [{ name: "x", ratio: Number.NaN }]), "m · x")
+})
+
+test("按打码规则认出当前 key 所属分组", () => {
+  const plain = "sk-MyuxYlnBQxKpJ3RyW9F9RZD5E9Jwhu57r4kFLt803ciaDLp7"
+  const keys = [
+    { key: "abcd**********wxyz", group: "别的组" },
+    { key: "Myux**********DLp7", group: "gpt 稳定分组" },
+  ]
+  assert.equal(I.matchMaskedKey(keys, plain)?.group, "gpt 稳定分组")
+})
+
+test("对不上就返回 null，不瞎猜分组", () => {
+  assert.equal(I.matchMaskedKey([{ key: "abcd**********wxyz", group: "x" }], "sk-Myux1234"), null)
+  assert.equal(I.matchMaskedKey([{ key: "没有打码的明文" }], "sk-MyuxYlnBQxKpJ3RyW9F9"), null)
+})

@@ -308,8 +308,91 @@ async function probeKey({ fetchImpl = fetch, baseUrl, ua, key, model }) {
   return { ok: false, error: `key 验不过（HTTP ${res.status}）：${body.slice(0, 160)}` }
 }
 
+// 分组广场：/api/group-plaza 匿名就能读，一次给出每个分组的价格倍率与模型清单。
+// 这是唯一能拿到「分组 → 模型 → 倍率」三者的接口——/api/user/self/groups 只有名字和倍率，
+// /api/models 只有 分组id → 模型，两边对不上号。
+async function fetchPlaza(origin) {
+  try {
+    const res = await fetch(`${origin}/api/group-plaza`)
+    if (!res.ok) return []
+    const body = await res.json()
+    const items = Array.isArray(body?.data?.items) ? body.data.items : []
+    return items
+      .map((it) => ({
+        id: Number(it?.group_id),
+        name: String(it?.name ?? "").trim(),
+        ratio: Number(it?.ratio ?? 0),
+        models: String(it?.models ?? "")
+          .split(",")
+          .map((m) => m.trim())
+          .filter(Boolean),
+      }))
+      .filter((g) => g.name && g.models.length)
+  } catch {
+    return []
+  }
+}
+
+// 把「模型 → 所在分组」整理成索引，并压成一句能塞进模型名的话。
+//
+// 实测 gpt-6-astra 一个模型就横跨 14 个分组、倍率 0.075~0.45 差 6 倍，
+// 全铺开会把选择框撑成小作文，所以多个分组时只留「几个组、最低多少」。
+function groupIndex(groups) {
+  const byModel = new Map()
+  for (const g of groups) {
+    for (const m of g.models) {
+      if (!byModel.has(m)) byModel.set(m, [])
+      byModel.get(m).push(g)
+    }
+  }
+  return byModel
+}
+
+function annotate(name, groups) {
+  if (!groups || groups.length === 0) return name
+  const ratios = groups.map((g) => g.ratio).filter((r) => Number.isFinite(r) && r > 0)
+  const cheapest = ratios.length ? Math.min(...ratios) : null
+  if (groups.length === 1) {
+    const only = groups[0]
+    return cheapest === null ? `${name} · ${only.name}` : `${name} · ${only.name} ×${trimRatio(cheapest)}`
+  }
+  // 多分组：只说规模与最低倍率，细节去 /api/group-plaza 看
+  const tail = cheapest === null ? "" : ` 最低×${trimRatio(cheapest)}`
+  return `${name} · ${groups.length}组${tail}`
+}
+
+// 0.075 保留三位，0.45 保留两位，去掉多余的 0
+function trimRatio(r) {
+  const s = r.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")
+  return s
+}
+
+// 用打码规则（前4 + ** + 后4，实测明文 MyuxYlnB…DLp7 → Myux**********DLp7）
+// 认出列表里哪把是当前 key，从而知道它绑的分组。
+//
+// 目前 provider.models 没用到它：实测账号里 key 的分组（cg_46 / gpt会员分组 /
+// 套餐专用分组）与分组广场售卖的分组完全是两套命名，对不上，打勾会是个假的 ✓。
+// 留着是因为「判断这把 key 属于哪个分组」本身是该知道的，只是不该拿来标注售价。
+function matchMaskedKey(keys, plainKey) {
+  const raw = String(plainKey ?? "").replace(/^sk-/, "")
+  if (raw.length < 12) return null
+  const prefix = raw.slice(0, 4)
+  const suffix = raw.slice(-4)
+  for (const k of keys) {
+    const masked = String(k?.key ?? "")
+    if (!masked.includes("**")) continue
+    if (masked.startsWith(prefix) && masked.endsWith(suffix)) return k
+  }
+  return null
+}
+
 export const _internal = {
   modelEntry,
+  fetchPlaza,
+  groupIndex,
+  annotate,
+  trimRatio,
+  matchMaskedKey,
   deviceId,
   credsOf,
   panel,
@@ -585,7 +668,21 @@ export const StarApiPlugin = async (input, options = {}) => {
         }
         if (list.length === 0) list.push(...(await publicModels(origin)))
         if (list.length === 0) return provider.models
-        return Object.fromEntries([...new Set(list)].map((id) => [id, modelEntry(id)]))
+
+        // 分组广场给的是「分组 → 模型 → 倍率」。注意它只覆盖在售的几十个模型，
+        // 而 /api/pricing 是全站目录（一百多个），两者不是一回事：没在广场里的
+        // 模型通常说明当前没有分组在卖，仍然列出来，但不加后缀。
+        const groups = await fetchPlaza(origin)
+        const index = groupIndex(groups)
+
+        const entries = [...new Set(list)].map((id) => {
+          const gs = index.get(id) ?? []
+          return { id, name: annotate(id, gs) }
+        })
+
+        return Object.fromEntries(
+          entries.map(({ id, name }) => [id, modelEntry(id, name)]),
+        )
       },
     },
   }
