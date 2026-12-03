@@ -220,7 +220,7 @@ function nextReset() {
 // 麻烦在分组：建出来的 key 能不能真跑，取决于该分组的租约还活着没
 // （活动租约过期后 chat 会回 lease_group_denied）。这没法事先判断，
 // 只能建完打一次真实请求验一验，不通就删掉，别在账号里留垃圾。
-export async function createWorkingKey({ panel, fetchImpl = fetch, baseUrl, ua, group, probeModel }) {
+async function createWorkingKey({ panel, fetchImpl = fetch, baseUrl, ua, group, probeModel }) {
   let target = String(group ?? "").trim()
   if (!target) {
     // 没指定就跟账号里最近用过的那把 key 同分组——它至少证明过自己能用。
@@ -269,7 +269,7 @@ export async function createWorkingKey({ panel, fetchImpl = fetch, baseUrl, ua, 
 }
 
 // 用一次真实的最小请求确认 key 能用；403/503 的 code 翻成人话。
-export async function probeKey({ fetchImpl = fetch, baseUrl, ua, key, model }) {
+async function probeKey({ fetchImpl = fetch, baseUrl, ua, key, model }) {
   const target = String(model ?? "").trim()
   if (!target) {
     // 没有可用模型名时退回 /v1/models，只能验到「key 本身有效」。

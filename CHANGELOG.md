@@ -9,6 +9,15 @@
 - 签到成功路径（`POST /api/user/checkin`）需账号当月充值后才能端到端验证
 - 用一把真实可用的 `sk-` key 跑通对话，确认 `model_not_found` 之外的正常链路
 
+## [0.1.1] - 2026-12-03
+
+### 修复
+- **插件加载即崩溃**：`createWorkingKey` / `probeKey` 曾被写成 `export async function`，而 magpie 会把入口文件的每个导出函数都当作插件钩子调用一次，于是加载时以 `panel is not a function` 失败。改为模块内函数，只通过 `_internal` 暴露给测试。入口现在只导出 `_internal`、`StarApiPlugin`、`default`。
+
+### 说明
+- 本地单测覆盖不到这个坑：测试走 `_internal` 取值，不会触发「导出即入口」那条路径。验证插件能否加载必须真的 `magpie plugin add`。
+
+
 ## [0.1.0] - 2026-12-02
 
 首个版本。
