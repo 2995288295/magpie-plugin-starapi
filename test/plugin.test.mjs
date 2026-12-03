@@ -348,3 +348,33 @@ test("对不上就返回 null，不瞎猜分组", () => {
   assert.equal(I.matchMaskedKey([{ key: "abcd**********wxyz", group: "x" }], "sk-Myux1234"), null)
   assert.equal(I.matchMaskedKey([{ key: "没有打码的明文" }], "sk-MyuxYlnBQxKpJ3RyW9F9"), null)
 })
+
+// 分组选择：模型 id 带 #分组号，fetch 时剥掉后缀并换成该分组的 key
+test("带分组后缀的模型 id 能被拆开", () => {
+  assert.deepEqual(I.splitModelId("gpt-6-astra#g:12"), { model: "gpt-6-astra", gid: "12" })
+  assert.deepEqual(I.splitModelId("gpt-6-astra#g:enterprise_2"), { model: "gpt-6-astra", gid: "enterprise_2" })
+  assert.deepEqual(I.splitModelId("gpt-6-astra"), { model: "gpt-6-astra", gid: "" })
+})
+
+test("模型名自带 # 时不误切", () => {
+  assert.deepEqual(I.splitModelId("org/model#beta"), { model: "org/model#beta", gid: "" })
+  assert.deepEqual(I.splitModelId("a#1#2"), { model: "a#1#2", gid: "" })
+  assert.deepEqual(I.splitModelId("claude-3#g:"), { model: "claude-3#g:", gid: "" })
+})
+
+test("按分组号选 key，选不到就回退默认 key", () => {
+  const gk = [
+    { gid: "1", name: "enterprise_2", key: "sk-a" },
+    { gid: "2", name: "enterprise_3", key: "sk-b" },
+  ]
+  assert.equal(I.keyForModel(gk, "2", "sk-default"), "sk-b")
+  assert.equal(I.keyForModel(gk, "99", "sk-default"), "sk-default")
+  assert.equal(I.keyForModel(gk, "", "sk-default"), "sk-default")
+  assert.equal(I.keyForModel(undefined, "1", "sk-default"), "sk-default")
+})
+
+test("joinModelId 与 splitModelId 互为逆运算", () => {
+  assert.equal(I.splitModelId(I.joinModelId("deepseek-v4-pro", "7")).model, "deepseek-v4-pro")
+  assert.equal(I.splitModelId(I.joinModelId("deepseek-v4-pro", "7")).gid, "7")
+  assert.equal(I.splitModelId(I.joinModelId("gpt-6-astra", "enterprise_2")).gid, "enterprise_2")
+})

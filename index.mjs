@@ -69,11 +69,19 @@ function credsOf(auth) {
     apiKey: String(auth?.key ?? "").trim(),
     email: String(meta.email ?? "").trim(),
     group: String(meta.group ?? "").trim(),
+    // 按分组开通时存下来的 [{ gid, name, ratio, key, models }]
+    groupKeys: Array.isArray(meta.groupKeys) ? meta.groupKeys : [],
   }
 }
 
 // 面板只会给打码后的 key（yZ9e**********PcR9），这种串当然验不过去，
 // 单独认一下才能给出「去控制台重新复制」这种有用的提示。
+// new-api 的 key 存的是裸串，OpenAI 客户端要 sk- 前缀。
+function withPrefix(key) {
+  const raw = String(key ?? "").trim()
+  return raw.startsWith("sk-") ? raw : `sk-${raw}`
+}
+
 function looksMasked(key) {
   return /\*{2,}/.test(String(key ?? ""))
 }
@@ -102,14 +110,26 @@ async function panel(creds, path, { method = "GET", body, query, origin = SITE }
   if (creds.uid) headers["new-api-user"] = creds.uid
   if (body !== undefined) headers["content-type"] = "application/json"
 
+  // 面板在密集请求后会短暂返回空 body（实测连发几十个建 key 请求后就是这样），
+  // 所以对「空响应」与网络错误做有限重试；业务错误（success:false）不重试。
   let res
-  try {
-    res = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
-  } catch (err) {
-    return { ok: false, status: 0, data: null, code: "", message: `无法连接 ${url.host}：${err?.message ?? err}` }
+  let text = ""
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 800 * attempt))
+    try {
+      res = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
+      text = await res.text()
+    } catch (err) {
+      if (attempt === 2) {
+        return { ok: false, status: 0, data: null, code: "", message: `无法连接 ${url.host}：${err?.message ?? err}` }
+      }
+      continue
+    }
+    if (text.trim()) break
   }
-
-  const text = await res.text()
+  if (!text.trim()) {
+    return { ok: false, status: res?.status ?? 0, data: null, code: "", message: "面板返回了空响应（可能是请求过快被限流，稍后再试）" }
+  }
   let json = null
   try {
     json = text ? JSON.parse(text) : null
@@ -259,7 +279,7 @@ async function createWorkingKey({ panel, fetchImpl = fetch, baseUrl, ua, group, 
     return { ok: false, error: "建 key 成功，但读不回明文（面板可能关了取 key 的接口）" }
   }
 
-  const key = raw.startsWith("sk-") ? raw : `sk-${raw}`
+  const key = withPrefix(raw)
   const probed = await probeKey({ fetchImpl, baseUrl, ua, key, model: probeModel })
   if (!probed.ok) {
     await panel(`/api/token/${id}`, { method: "DELETE" })
@@ -373,6 +393,34 @@ function trimRatio(r) {
 // 目前 provider.models 没用到它：实测账号里 key 的分组（cg_46 / gpt会员分组 /
 // 套餐专用分组）与分组广场售卖的分组完全是两套命名，对不上，打勾会是个假的 ✓。
 // 留着是因为「判断这把 key 属于哪个分组」本身是该知道的，只是不该拿来标注售价。
+// 模型条目 id 带分组后缀：`gpt-6-astra#12`。magpie 把这个 id 原样发回来，
+// 我们在 fetch 里剥掉后缀、换成该分组那把 key，就能做到「选了哪个分组就走哪个分组」。
+const GROUP_SEP = "#g:"
+
+function splitModelId(id) {
+  const raw = String(id ?? "")
+  const at = raw.lastIndexOf(GROUP_SEP)
+  if (at <= 0 || at === raw.length - 1) return { model: raw, gid: "" }
+  const gid = raw.slice(at + GROUP_SEP.length)
+  // 只认我们自己加的前缀，绝不猜：模型名里本来就可能有 #，靠猜会切错。
+  if (!gid) return { model: raw, gid: "" }
+  return { model: raw.slice(0, at), gid }
+}
+
+function joinModelId(model, gid) {
+  return gid ? `${model}${GROUP_SEP}${gid}` : model
+}
+
+// 从账号里挑出这把模型该用的 key：有 gid 就用对应分组，没有就用默认那把。
+function keyForModel(groupKeys, gid, fallback) {
+  const list = Array.isArray(groupKeys) ? groupKeys : []
+  if (gid) {
+    const hit = list.find((g) => String(g.gid) === String(gid))
+    if (hit?.key) return hit.key
+  }
+  return fallback
+}
+
 function matchMaskedKey(keys, plainKey) {
   const raw = String(plainKey ?? "").replace(/^sk-/, "")
   if (raw.length < 12) return null
@@ -386,13 +434,125 @@ function matchMaskedKey(keys, plainKey) {
   return null
 }
 
+// 给每个「能跑出模型」的分组各留一把 key，并把该分组的模型清单记下来。
+//
+// 为什么要真的建 key：分组绑在 key 上，请求改不了（实测 x-group 无效）。所以
+// 「选某个分组」这个动作必须落到「用那把属于该分组的 key」上。
+//
+// 为什么建完要问 /v1/models：只有问 key 自己才知道该分组现在有哪些模型。
+// 分组名一样不代表模型集一样——实测 enterprise_2 有 13 个、enterprise_3 只有 5 个、
+// gpt 稳定分组当时是 0 个（分组还在，渠道全挂）。
+//
+// 空模型的分组立刻删 key，不在账号里留垃圾；取名带 "magpie " 前缀，方便用户认出来。
+async function modelsOf(key, fetchImpl, baseUrl, ua) {
+  try {
+    const res = await fetchImpl(`${baseUrl}/models`, {
+      headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+    })
+    if (!res.ok) return []
+    const body = await res.json().catch(() => null)
+    return Array.isArray(body?.data) ? body.data.map((m) => String(m?.id ?? "")).filter(Boolean) : []
+  } catch {
+    return []
+  }
+}
+
+async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, onLog }) {
+  const log = typeof onLog === "function" ? onLog : () => {}
+  const list = Array.isArray(groups) ? groups : []
+  const kept = []
+  const skipped = []
+
+  // 先看账号里已经有哪些 "magpie <分组>" 的 key：重复跑要复用，不能每次再建一把。
+  // 踩过：第一轮跑完留下同名 key，第二轮新建后取 key 接口对不上 id，
+  // 23 个分组全报「面板没有回明文 key」，账号里还堆了一堆垃圾。
+  const existing = new Map()
+  const listed = await panel(creds, "/api/token/", { query: { p: 0, size: 100 }, origin })
+  for (const t of Array.isArray(listed.data?.items) ? listed.data.items : []) {
+    const n = String(t?.name ?? "").trim()
+    if (n.startsWith("magpie ") && t?.status === 1) existing.set(n.slice(7).trim(), t.id)
+  }
+
+  let first = true
+  for (const g of list) {
+    const name = String(g?.name ?? "").trim()
+    if (!name) continue
+
+    // 分组之间留间隔：23 个分组连着打会让面板开始回空响应（实测）。
+    if (!first) await new Promise((r) => setTimeout(r, 400))
+    first = false
+
+    let id = existing.get(name)
+    if (id !== undefined) {
+      // 复用已有的那把：直接取 key，能取到就不必新建
+      const reuse = await panel(creds, `/api/token/${id}/key`, { method: "POST", origin })
+      const reuseKey = String(reuse.data?.key ?? "").trim()
+      if (reuseKey && !looksMasked(reuseKey)) {
+        const models = await modelsOf(withPrefix(reuseKey), fetchImpl, baseUrl, ua)
+        if (models.length > 0) {
+          kept.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), key: withPrefix(reuseKey), models })
+          log(`· ${name} ×${g.ratio}：复用已有 key，${models.length} 个模型`)
+          continue
+        }
+      }
+      // 复用不了就删掉重来，避免留着一把不能用的
+      await panel(creds, `/api/token/${id}`, { method: "DELETE", origin })
+      id = undefined
+    }
+
+    const made = await panel(creds, "/api/token/", {
+      method: "POST",
+      origin,
+      body: {
+        name: `magpie ${name}`,
+        remain_quota: 0,
+        expired_time: -1,
+        unlimited_quota: true,
+        model_limits_enabled: false,
+        model_limits: "",
+        allow_ips: "",
+        group: name,
+      },
+    })
+    if (!made.ok) { skipped.push({ name, why: made.message || `HTTP ${made.status}` }); continue }
+
+    id = made.data?.id
+    const reveal = await panel(creds, `/api/token/${id}/key`, { method: "POST", origin })
+    let key = String(reveal.data?.key ?? "").trim()
+    if (!key || looksMasked(key)) {
+      await panel(creds, `/api/token/${id}`, { method: "DELETE", origin })
+      skipped.push({ name, why: "面板没有回明文 key" })
+      continue
+    }
+    key = withPrefix(key)
+
+    const models = await modelsOf(key, fetchImpl, baseUrl, ua)
+    if (models.length === 0) {
+      await panel(creds, `/api/token/${id}`, { method: "DELETE", origin })
+      skipped.push({ name, why: "这个分组当前没有可用模型" })
+      log(`· ${name}：没有可用模型，已删掉刚建的 key`)
+      continue
+    }
+
+    kept.push({ gid: String(g.id ?? id), name, ratio: Number(g.ratio ?? 0), key, models })
+    log(`· ${name} ×${g.ratio}：${models.length} 个模型`)
+  }
+
+  return { kept, skipped }
+}
+
 export const _internal = {
   modelEntry,
   fetchPlaza,
   groupIndex,
   annotate,
   trimRatio,
+  withPrefix,
   matchMaskedKey,
+  splitModelId,
+  joinModelId,
+  keyForModel,
+  provisionGroups,
   deviceId,
   credsOf,
   panel,
@@ -436,7 +596,7 @@ export const StarApiPlugin = async (input, options = {}) => {
   }
 
   // 浏览器登录成功后收尾：用 Cookie 认账号；没给 key 就自己建一把并验通。
-  async function finishWithBrowser({ cookie, uid, email }, explicitKey, { group, probeModel } = {}) {
+  async function finishWithBrowser({ cookie, uid, email }, explicitKey, { group, probeModel, provision, log } = {}) {
     const creds = { cookie, uid }
     const me = await panel(creds, "/api/user/self", { origin })
     if (!me.ok) {
@@ -459,6 +619,34 @@ export const StarApiPlugin = async (input, options = {}) => {
       group_ = made.group
     }
 
+    // 按分组开通：给每个「真的跑得出模型」的分组各留一把 key。
+    // 这一步会产生真实请求，所以只在用户明确要的时候跑。
+    let groupKeys
+    if (provision) {
+      const mine = await panel(creds, "/api/user/self/groups", { origin })
+      const pool = Object.entries(mine.data ?? {}).map(([name, info]) => ({
+        id: name,
+        name,
+        ratio: Number(info?.ratio ?? 0),
+      }))
+      if (pool.length > 0) {
+        log?.(`开始逐个分组试 key（${pool.length} 个分组）…`)
+        const out = await provisionGroups({
+          creds,
+          origin,
+          fetchImpl: fetch,
+          baseUrl,
+          groups: pool,
+          ua: UA,
+          onLog: log,
+        })
+        groupKeys = out.kept
+        for (const miss of out.skipped) log?.(`· 跳过 ${miss.name}：${miss.why}`)
+        log?.(`可用分组 ${out.kept.length} 个，已为它们各留一把 key`)
+        if (out.kept.length > 0) key = out.kept[0].key
+      }
+    }
+
     return {
       type: "success",
       key,
@@ -468,6 +656,7 @@ export const StarApiPlugin = async (input, options = {}) => {
         uid: String(user.id ?? uid ?? ""),
         email: String(user.email ?? user.username ?? email ?? ""),
         group: group_,
+        ...(groupKeys ? { groupKeys } : {}),
       },
     }
   }
@@ -515,6 +704,12 @@ export const StarApiPlugin = async (input, options = {}) => {
               message: "已有 API key（留空则自动新建一把）",
               placeholder: "sk-…",
             },
+            {
+              type: "text",
+              key: "provision",
+              message: "按分组开通？填 all 则为每个可用分组各建一把 key（会多发几十个请求，留空则跳过）",
+              placeholder: "all",
+            },
           ],
           async authorize(inputs, ctx) {
             const explicit = String(inputs?.apiKey ?? "").trim()
@@ -537,10 +732,11 @@ export const StarApiPlugin = async (input, options = {}) => {
             if (!res.ok) return { type: "failed", error: res.error }
 
             const group = String(inputs?.group ?? "").trim()
+            const provision = /^all$/i.test(String(inputs?.provision ?? "").trim())
             return finishWithBrowser(
               { cookie: res.cookie, uid: res.uid, email: res.email },
               explicit,
-              { group, probeModel: options?.probeModel },
+              { group, probeModel: options?.probeModel, provision, log: input?.magpie?.log },
             )
           },
         },
@@ -549,18 +745,38 @@ export const StarApiPlugin = async (input, options = {}) => {
       async loader(getAuth) {
         const auth = await getAuth()
         const creds = credsOf(auth)
-        if (!creds.apiKey) return {}
+        const groupKeys = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
+        if (!creds.apiKey && groupKeys.length === 0) return {}
         return {
           baseURL: baseUrl,
           apiKey: creds.apiKey,
           async fetch(request, init) {
             const headers = new Headers(init?.headers)
             headers.set("x-magpie-plugin", `starapi/${VERSION}`)
-            const res = await fetch(request, { ...init, headers })
+
+            // 模型 id 带 #分组号时，剥掉后缀换回真模型名，并换成该分组那把 key。
+            // 分组绑在 key 上、请求头改不了，所以「选分组」只能靠换 key 实现。
+            let body = init?.body
+            if (typeof body === "string" && body.includes(GROUP_SEP)) {
+              try {
+                const parsed = JSON.parse(body)
+                const { model, gid } = splitModelId(parsed?.model)
+                if (gid) {
+                  parsed.model = model
+                  body = JSON.stringify(parsed)
+                  const key = keyForModel(groupKeys, gid, creds.apiKey)
+                  if (key) headers.set("authorization", `Bearer ${key}`)
+                }
+              } catch {
+                // body 不是 JSON 就原样放过，让厂商自己报错
+              }
+            }
+
+            const res = await fetch(request, { ...init, body, headers })
             if (res.status !== 401) return res
             // 401 才可能是 key 失效；403 在 new-api 里通常是「这个模型这组不可用」。
-            const body = await res.clone().text()
-            const err = new Error(`Star API 拒绝了这把 key：${body.slice(0, 200) || "HTTP 401"}`)
+            const detail = await res.clone().text()
+            const err = new Error(`Star API 拒绝了这把 key：${detail.slice(0, 200) || "HTTP 401"}`)
             err.signIn = "expired"
             throw err
           },
@@ -661,6 +877,22 @@ export const StarApiPlugin = async (input, options = {}) => {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
         const creds = credsOf(auth)
+
+        // 已按分组开通：每个分组的模型单独列一条，id 带 #分组号，
+        // 选哪条就走哪条所属分组的 key。分组名放前面，选择框里自然聚成一块。
+        const groupKeys = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
+        if (groupKeys.length > 0) {
+          const out = {}
+          for (const g of groupKeys) {
+            const ratio = trimRatio(g.ratio)
+            for (const model of g.models ?? []) {
+              const id = joinModelId(model, g.gid)
+              out[id] = modelEntry(id, `${g.name}${ratio ? ` ×${ratio}` : ""} · ${model}`)
+            }
+          }
+          if (Object.keys(out).length > 0) return out
+        }
+
         const list = []
         if (creds.token || creds.cookie) {
           const mine = await panel(creds, "/api/user/models", { origin })
