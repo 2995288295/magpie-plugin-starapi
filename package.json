@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-starapi",
-  "version": "0.13.2",
+  "version": "0.13.3",
   "description": "magpie provider plugin: Star API（飓星API / token.stellaisle.com）中转站，OpenAI 兼容对话、模型自动发现、钱包额度与每日自动签到",
   "type": "module",
   "main": "./index.mjs",
@@ -46,6 +46,6 @@
     }
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "STARAPI_NO_HEALTH_CACHE=1 node --test test/*.test.mjs"
   }
 }

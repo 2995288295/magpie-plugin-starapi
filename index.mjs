@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, dirname } from "node:path"
 // Star API（飓星API）—— magpie 供应商插件
 //
 // 站点是 new-api 系面板（token.stellaisle.com），两套鉴权并存：
@@ -801,12 +803,54 @@ const healingNow = new Set()
 // 所以记下最近的成功/失败，列表把活着的那批往前排：点开选择框第一个就能用。
 const modelHealth = new Map()
 const HEALTH_KEEP = 6 * 60 * 60_000
+// 存在 cache 里而不是配置里：这是「最近跑通没」的临时判断，丢了最多是排序差一点，
+// 不值得写进登录态；但也不能只放内存——喜鹊重启一次就全忘了。
+const HEALTH_FILE = join(homedir(), ".cache", "magpie-plugin-starapi", "health.json")
+let healthLoaded = false
+let healthSaveTimer = null
+
+function loadHealth() {
+  if (healthLoaded) return
+  healthLoaded = true
+  try {
+    const raw = JSON.parse(readFileSync(HEALTH_FILE, "utf8"))
+    const now = Date.now()
+    for (const [k, v] of Object.entries(raw ?? {})) {
+      if (!v || typeof v !== "object") continue
+      const ok = Number(v.ok ?? 0)
+      const fail = Number(v.fail ?? 0)
+      if (Math.max(ok, fail) < now - HEALTH_KEEP) continue
+      modelHealth.set(k, { ok, fail })
+    }
+  } catch {
+    // 没有这个文件是正常情况
+  }
+}
+
+function saveHealth() {
+  if (process.env.STARAPI_NO_HEALTH_CACHE) return
+  try {
+    mkdirSync(dirname(HEALTH_FILE), { recursive: true })
+    const now = Date.now()
+    const out = {}
+    let n = 0
+    for (const [k, v] of modelHealth) {
+      if (Math.max(Number(v.ok ?? 0), Number(v.fail ?? 0)) < now - HEALTH_KEEP) continue
+      out[k] = v
+      if (++n >= 200) break
+    }
+    writeFileSync(HEALTH_FILE, JSON.stringify(out))
+  } catch {
+    // 写不进去就算了，排序退化成按倍率
+  }
+}
 
 function healthKey(uid, model) {
   return `${String(uid ?? "")}:${String(model ?? "")}`
 }
 
 function noteModelHealth(uid, model, ok) {
+  loadHealth()
   const model_ = String(model ?? "").trim()
   if (!model_ || model_ === "undefined") return
   const now = Date.now()
@@ -815,10 +859,19 @@ function noteModelHealth(uid, model, ok) {
     ok: ok ? now : prev.ok,
     fail: ok ? 0 : now,
   })
+  // 一次请求可能改几十个模型的顺序，攒一下再落盘
+  if (!healthSaveTimer) {
+    healthSaveTimer = setTimeout(() => {
+      healthSaveTimer = null
+      saveHealth()
+    }, 2_000)
+    healthSaveTimer.unref?.()
+  }
 }
 
 // 0 = 最近跑通过，1 = 没试过，2 = 最近失败过
 function modelRank(uid, model) {
+  loadHealth()
   const h = modelHealth.get(healthKey(uid, model))
   if (!h) return 1
   const now = Date.now()
