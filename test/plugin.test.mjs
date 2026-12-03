@@ -684,3 +684,23 @@ test("公共接口缓存：TTL 内命中缓存，过期后重新请求", async (
     I.clearMemos();
   }
 });
+
+test("分组标签：优先用站点写的中文说明，没有才退回名字", () => {
+  assert.equal(I.groupLabel({ name: "enterprise_2", desc: "企业稳定特价分组" }), "企业稳定特价分组");
+  assert.equal(I.groupLabel({ name: "gpt-plus", desc: "" }), "gpt-plus");
+  assert.equal(I.groupLabel({ name: "gpt-plus" }), "gpt-plus");
+});
+
+test("分组标签：压掉换行和多余空格，太长就截断", () => {
+  assert.equal(I.groupLabel({ name: "x", desc: " 不降智，  全量旗舰算力；\n纯 Pro 专属资源池 " }), "不降智， 全量旗舰算力； 纯 Pro 专属资源池");
+  const long = I.groupLabel({ name: "x", desc: "a".repeat(40) });
+  assert.equal(long.length, 25, "截到 24 个字符再加省略号");
+  assert.ok(long.endsWith("…"));
+});
+
+test("模型条目：倍率走 rate 字段，0 和 NaN 不写", () => {
+  assert.equal(I.modelEntry("m#g:2", "m · 企业稳定特价分组", 0.18).rate, 0.18);
+  assert.equal("rate" in I.modelEntry("m", "m", 0), false, "0 表示没有倍率，不是免费");
+  assert.equal("rate" in I.modelEntry("m", "m", Number.NaN), false);
+  assert.equal(I.modelEntry("m#g:2", "m · x", 0.18).name, "m · 企业稳定特价分组".replace("企业稳定特价分组", "x"));
+});

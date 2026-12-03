@@ -51,8 +51,21 @@ const SEED_MODELS = [
 // 小工具
 // ---------------------------------------------------------------------------
 
-function modelEntry(id, name) {
-  return { id, name: name || id, limit: { ...LIMIT }, tool_call: true, reasoning: true }
+function modelEntry(id, name, rate) {
+  const out = { id, name: name || id, limit: { ...LIMIT }, tool_call: true, reasoning: true }
+  // 倍率交给 magpie 自己的 rate 徽章，不再拼进名字里——0 表示没有倍率，不是免费。
+  const n = Number(rate)
+  if (Number.isFinite(n) && n > 0) out.rate = n
+  return out
+}
+
+// 分组的中文说明。/api/user/self/groups 的 desc 比名字有用得多：
+// enterprise_2 → "企业稳定特价分组"、gpt-plus → "plus号池，价格便宜，但是容易拉闸"。
+// 站点自己写得很直白，直接拿来当标签；没有 desc 才退回名字。
+function groupLabel(g) {
+  const desc = String(g?.desc ?? "").replace(/\s+/g, " ").trim()
+  const label = desc || String(g?.name ?? "").trim()
+  return label.length > 24 ? `${label.slice(0, 24)}…` : label
 }
 
 // 稳定的设备指纹：面板的 X-Device-Id 只是让风控别把每个请求当成新设备。
@@ -220,6 +233,28 @@ async function readPublicModels(origin) {
 // 所以列模型时要把它们剔掉——列出来只会让人点出一个错。
 //
 // /api/pricing 公共可读且免费，缓存 10 分钟，避免每次列模型都多打一次请求。
+// 分组名 → 站点写的中文说明（"enterprise_2" → "企业稳定特价分组"）。
+// 只在老登录态缺 desc 时补拉；需要登录态，登录失败就返回空表，显示退回分组名。
+async function groupDescriptions(creds, origin) {
+  const key = `groupDesc:${origin}:${creds.uid ?? ""}`
+  return memo(key, 600_000, async () => {
+    const map = new Map()
+    try {
+      const res = await panel(creds, "/api/user/self/groups", { origin })
+      const data = res?.data
+      if (data && typeof data === "object") {
+        for (const [name, info] of Object.entries(data)) {
+          const desc = String(info?.desc ?? "").trim()
+          if (desc) map.set(name, desc)
+        }
+      }
+    } catch {
+      // 读不到就当没有说明，不影响列模型
+    }
+    return map
+  })
+}
+
 async function imageOnlyModels(origin) {
   return memo(`imageOnly:${origin}`, 600_000, () => readImageOnly(origin))
 }
@@ -598,11 +633,11 @@ function cachedHeal(uid, gid) {
   return hit.key
 }
 
-async function rebuildGroupKey({ creds, origin, gid, name, ratio, fetchImpl, baseUrl, ua, onLog }) {
+async function rebuildGroupKey({ creds, origin, gid, name, ratio, desc, fetchImpl, baseUrl, ua, onLog }) {
   if (!creds?.cookie) return { ok: false, reason: "没有网页登录态，无法自动重建 key" }
   const out = await provisionGroups({
     creds, origin, fetchImpl, baseUrl, ua,
-    groups: [{ id: gid, name, ratio }],
+    groups: [{ id: gid, name, ratio, desc }],
     onLog,
   })
   const kept = out.kept?.[0]
@@ -657,7 +692,8 @@ async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, u
         return
       }
       const models = await modelsOf(withPrefix(raw), fetchImpl, baseUrl, ua)
-      catalog.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), models })
+      const desc = String(g.desc ?? "").trim()
+      catalog.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), desc, models })
       log?.(`· ${name} ×${Number(g.ratio ?? 0)}：${models.length} 个模型（探测用的 key 已删）`)
     } finally {
       await call(`/api/token/${id}`, { method: "DELETE" })
@@ -712,7 +748,7 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
       if (reuseKey && !looksMasked(reuseKey)) {
         const models = await modelsOf(withPrefix(reuseKey), fetchImpl, baseUrl, ua)
         if (models.length > 0) {
-          kept.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), key: withPrefix(reuseKey), models })
+          kept.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), desc: String(g.desc ?? "").trim(), key: withPrefix(reuseKey), models })
           log(`· ${name} ×${g.ratio}：复用已有 key，${models.length} 个模型`)
           continue
         }
@@ -756,7 +792,7 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
       continue
     }
 
-    kept.push({ gid: String(g.id ?? id), name, ratio: Number(g.ratio ?? 0), key, models })
+    kept.push({ gid: String(g.id ?? id), name, ratio: Number(g.ratio ?? 0), desc: String(g.desc ?? "").trim(), key, models })
     log(`· ${name} ×${g.ratio}：${models.length} 个模型`)
   }
 
@@ -772,6 +808,7 @@ export const _internal = {
   fetchPlaza,
   groupIndex,
   annotate,
+  groupLabel,
   trimRatio,
   withPrefix,
   matchMaskedKey,
@@ -855,6 +892,7 @@ export const StarApiPlugin = async (input, options = {}) => {
       id: name,
       name,
       ratio: Number(info?.ratio ?? 0),
+      desc: String(info?.desc ?? "").trim(),
     }))
     if (pool.length === 0) return { type: "failed", error: "这个账号读不到分组列表，登录没成功" }
 
@@ -923,7 +961,7 @@ export const StarApiPlugin = async (input, options = {}) => {
         email: String(user.email ?? ""),
         group: group_,
         groupKeys: out.kept,
-        groupCatalog: healthy.map((c) => ({ name: c.name, ratio: c.ratio, count: c.models.length })),
+        groupCatalog: healthy.map((c) => ({ name: c.name, ratio: c.ratio, desc: c.desc ?? "", count: c.models.length })),
       },
     }
   }
@@ -1074,7 +1112,7 @@ export const StarApiPlugin = async (input, options = {}) => {
               let healKey = cachedHeal(creds.uid, target.gid)
               if (!healKey) {
                 const healed = await rebuildGroupKey({
-                  creds, origin, gid: target.gid, name: target.name, ratio: target.ratio,
+                  creds, origin, gid: target.gid, name: target.name, ratio: target.ratio, desc: target.desc,
                   fetchImpl: fetch, baseUrl, ua: UA,
                   onLog: input?.magpie?.log,
                 })
@@ -1224,12 +1262,18 @@ export const StarApiPlugin = async (input, options = {}) => {
         if (groupKeys.length > 0) {
           const out = {}
           const imageOnly = await imageOnlyModels(origin)
+          // 老登录态里存的 groupKeys 没有 desc。显示时补拉一次分组说明（10 分钟缓存），
+          // 免得用户为了看到中文分组名重新登录一遍。
+          let descMap = null
+          if (groupKeys.some((g) => !String(g?.desc ?? "").trim())) {
+            descMap = await groupDescriptions(creds, origin)
+          }
           for (const g of groupKeys) {
-            const ratio = trimRatio(g.ratio)
+            const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
             for (const model of g.models ?? []) {
               if (imageOnly?.has(model)) continue
               const id = joinModelId(model, g.gid)
-              out[id] = modelEntry(id, `${g.name}${ratio ? ` ×${ratio}` : ""} · ${model}`)
+              out[id] = modelEntry(id, `${model} · ${label}`, g.ratio)
             }
           }
           if (Object.keys(out).length > 0) return out
