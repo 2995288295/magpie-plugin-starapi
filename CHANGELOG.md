@@ -7,6 +7,12 @@
 
 （暂无）
 
+## [0.7.1] - 2026-12-03
+
+### Changed
+
+- 分发方式改为**只走 GitHub**：README 的安装命令换成 `magpie plugin add github:2995288295/magpie-plugin-starapi`，并说明 npm 上的 0.6.1 是历史版本、不同步。
+
 ## [0.7.0] - 2026-12-03
 
 ### Changed

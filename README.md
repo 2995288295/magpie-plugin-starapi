@@ -89,12 +89,15 @@ POST /api/token/batch/keys        # 批量版，body {ids:[...]}
 ## 装
 
 ```sh
-magpie plugin add magpie-plugin-starapi   # 从 npm
-magpie plugin add ./                      # 本地目录（改代码时）
+magpie plugin add github:2995288295/magpie-plugin-starapi   # 从 GitHub 装（推荐）
+magpie plugin add ./                                        # 本地目录（改代码时）
 magpie plugin login starapi
 ```
 
 装完在 magpie 的「供应商」里就能看到 **Star API 飓星**。
+
+> **以 GitHub 为准。** 这个插件只在 GitHub 上维护，代码、tag、Release 都在那边。
+> npm 上还留着一个 0.6.1 的历史版本，不保证同步——用 `github:` 装能拿到最新代码。
 
 ## 两种登录方式
 
