@@ -667,22 +667,54 @@ async function probeModels(key, fetchImpl, baseUrl, ua) {
   }
 }
 
+// 列模型时发现 key 失效：当场重建一把，并把内存里的登录态一起改掉。
+// 不写回 plugin-auth.json —— client.auth.set 是整体替换，写漏一个字段就把登录态弄坏，
+// 为省一次重建冒这个险不值。30 分钟内同一分组只修一次。
+const healingNow = new Set()
+
+async function healForList(g, creds, origin, log) {
+  const id = healKeyId(creds?.uid, g?.gid ?? g?.name)
+  const seen = healedKeys.get(id)
+  if (seen && Date.now() - seen.at < 30 * 60_000) return null
+  if (healingNow.has(id)) return null
+  healingNow.add(id)
+  try {
+    const out = await rebuildGroupKey({
+      creds,
+      origin,
+      gid: String(g.gid ?? g.name),
+      name: g.name,
+      ratio: Number(g.ratio ?? 0),
+      desc: String(g.desc ?? ""),
+      fetchImpl: fetch,
+      baseUrl: apiBaseOf(origin),
+      ua: UA,
+      onLog: log,
+    })
+    if (!out.ok) return null
+    // 这之后同一个进程里的请求就不用再撞一次 401 了。
+    g.key = out.key
+    if (out.entry?.models?.length) g.models = out.entry.models
+    return { models: out.entry?.models ?? [], key: out.key }
+  } catch {
+    return null
+  } finally {
+    healingNow.delete(id)
+  }
+}
+
 // 分组当前的模型列表。10 分钟缓存；查不成返回 null，调用方退回登录时存的快照。
 // /v1/models 免费（实测连查不消耗配额），所以可以放心定期刷。
-async function liveModelsOf(g, origin, onDead) {
+async function liveModelsOf(g, origin) {
   const key = `models:${origin}:${String(g?.gid ?? "")}:${String(g?.key ?? "").slice(-8)}`
-  return memo(
-    key,
-    600_000,
-    async () => {
-      const r = await probeModels(g.key, fetch, apiBaseOf(origin), UA)
-      if (r.ok) return { models: r.models }
-      // key 死了要单独说一声，但别每次列模型都喊：这一层有 60 秒冷却。
-      if (r.dead) onDead?.(g)
-      return null
-    },
-    { emptyTtlMs: 60_000 },
-  )
+  const hit = memoCache.get(key)
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.value
+
+  const r = await probeModels(g.key, fetch, apiBaseOf(origin), UA)
+  // 失败不缓存成「没有模型」，只把「key 死了」短暂记一下，好让调用方去修。
+  const value = r.ok ? { models: r.models, dead: false } : r.dead ? { models: [], dead: true } : null
+  if (value) memoCache.set(key, { at: Date.now(), value, ttl: value.dead ? 30_000 : 600_000 })
+  return value
 }
 
 // key 被删掉/失效时自愈。
@@ -889,6 +921,7 @@ export const _internal = {
   modelIdFor,
   probeModels,
   liveModelsOf,
+  healForList,
   labelMapOf,
   parseModelId,
   trimRatio,
@@ -1360,15 +1393,26 @@ export const StarApiPlugin = async (input, options = {}) => {
           // 顺手把每个分组的模型列表刷一遍（3 路并发）。站点上新模型能自动出现，
           // 死 key 也能当场发现；查不成就退回登录时的快照，绝不让列表变空。
           const live = new Map()
-          const onDead = (g) =>
-            input?.magpie?.log?.(`${g.name} 的 key 已失效，列表沿用上次的；下次请求会自动重建`)
           for (let i = 0; i < groupKeys.length; i += 3) {
             const slice = groupKeys.slice(i, i + 3)
-            const got = await Promise.all(slice.map((g) => liveModelsOf(g, origin, onDead)))
-            slice.forEach((g, n) => {
+            const got = await Promise.all(slice.map((g) => liveModelsOf(g, origin)))
+            for (let n = 0; n < slice.length; n += 1) {
+              const g = slice[n]
               const hit = got[n]
-              if (hit?.models?.length) live.set(g.gid, hit.models)
-            })
+              if (hit?.models?.length) {
+                live.set(g.gid, hit.models)
+                continue
+              }
+              if (!hit?.dead) continue
+              // 这把 key 真的失效了。列表当场把它修好，比让用户点下去撞 401 好。
+              const healed = await healForList(g, creds, origin, (m) => input?.magpie?.log?.(m))
+              if (healed?.models?.length) {
+                live.set(g.gid, healed.models)
+                input?.magpie?.log?.(`${g.name} 的 key 已失效，已自动重建一把，列表照常`)
+              } else {
+                input?.magpie?.log?.(`${g.name} 的 key 已失效，列表沿用上次的，可用 magpie plugin login starapi 重登`)
+              }
+            }
           }
 
           for (const g of groupKeys) {

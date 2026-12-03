@@ -761,3 +761,41 @@ test("刷新模型：拿到列表就是可用结果", async () => {
   const r = await I.probeModels("sk-x", fake, "https://x/v1", "UA");
   assert.deepEqual(r, { ok: true, dead: false, models: ["gpt-6.2-astra", "gpt-6.2-sol"] });
 });
+
+test("刷新模型：key 死时标记 dead，短时间内不重复打接口", async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return { status: 401, ok: false };
+  };
+  try {
+    I.clearMemos();
+    const g = { gid: "g1", key: "sk-dead" };
+    assert.deepEqual(await I.liveModelsOf(g, "https://dead.test"), { models: [], dead: true });
+    assert.deepEqual(await I.liveModelsOf(g, "https://dead.test"), { models: [], dead: true });
+    assert.equal(calls, 1, "30 秒内不重复探测同一把死 key");
+  } finally {
+    globalThis.fetch = realFetch;
+    I.clearMemos();
+  }
+});
+
+test("刷新模型：查不成返回 null，且不缓存（下次还要重试）", async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    throw new Error("offline");
+  };
+  try {
+    I.clearMemos();
+    const g = { gid: "g2", key: "sk-x" };
+    assert.equal(await I.liveModelsOf(g, "https://off.test"), null);
+    assert.equal(await I.liveModelsOf(g, "https://off.test"), null);
+    assert.equal(calls, 2, "断网这种临时失败不该被缓存成 10 分钟");
+  } finally {
+    globalThis.fetch = realFetch;
+    I.clearMemos();
+  }
+});
