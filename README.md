@@ -198,7 +198,7 @@ gpt-6.2-astra        0.18×   企业稳定特价
 ## 开发
 
 ```sh
-npm test          # 44 个用例，不需要联网、不碰账号
+npm test          # 68 个用例，不需要联网、不碰账号
 ```
 
 > Node 24 下必须带 glob；写 `node --test test/` 会因为 ESM 解析报错，所以 `package.json` 里写成 `node --test test/*.test.mjs`。

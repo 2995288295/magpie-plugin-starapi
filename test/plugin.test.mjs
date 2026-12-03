@@ -1086,3 +1086,26 @@ test("列表排序：活着的排在便宜的但没试过的前面", async () =>
     I.clearMemos()
   }
 });
+
+test("429 不是模型的错，不该被记成失败", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (() => {
+    const f = async () => new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 })
+    f.test = true
+    return f
+  })()
+  try {
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    const uid = "429-" + Math.random()
+    const creds = { uid, groupKeys: [{ gid: "e2", name: "enterprise_2", ratio: 0.18, key: "sk-2", models: ["m1"] }] }
+    const loader = await plugin.auth.loader(async () => ({ key: "sk-a", metadata: creds }))
+    const res = await loader.fetch("https://token.stellaisle.com/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m1", messages: [] }),
+    })
+    assert.equal(res.status, 429)
+    assert.equal(I.modelRank(uid, "m1"), 1, "429 之后仍然算「没试过」，不能被沉底");
+  } finally {
+    globalThis.fetch = realFetch
+  }
+});

@@ -1656,8 +1656,12 @@ export const StarApiPlugin = async (input, options = {}) => {
               if (!SWITCHABLE_STATUS.has(res.status)) break
               const next = attempts[i + 1]
               if (!next) {
-                // 所有分组都试完了：记下来，让这个模型下次排到后面去
-                noteModelHealth(creds.uid, requestedModel, false)
+                // 所有分组都试完了。只有「这个模型在这站确实没渠道」才值得记仇：
+                // 429/401/5xx/网络错误都是暂时的，记下来会让好模型被冤枉 6 小时
+                // （实测被 IP 封禁时，gpt-6.2-astra 就被这么记成了失败）。
+                if (res.status === 503 || res.status === 404 || res.status === 403) {
+                  noteModelHealth(creds.uid, requestedModel, false)
+                }
                 break
               }
               input?.magpie?.log?.(
