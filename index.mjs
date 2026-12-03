@@ -562,6 +562,39 @@ function joinModelId(model, gid) {
   return gid ? `${model}${GROUP_SEP}${gid}` : model
 }
 
+// 模型 id 同时是要显示给用户的副标题，所以写成「模型 · 分组说明」这种能看的样子：
+// `gpt-6.2-astra · 企业稳定特价分组`。分隔符用 " · "，模型名里不会有它。
+const LABEL_SEP = " · "
+
+function modelIdFor(model, label) {
+  return label ? `${model}${LABEL_SEP}${label}` : model
+}
+
+// label → 分组。列表和路由两边必须用同一套说明字，否则解析不出来。
+function labelMapOf(groupKeys, descMap) {
+  const map = new Map()
+  for (const g of Array.isArray(groupKeys) ? groupKeys : []) {
+    const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get?.(g.name) || "" })
+    if (label && !map.has(label)) map.set(label, g)
+  }
+  return map
+}
+
+// 从「模型 · 分组说明」里拆出模型名与分组。长说明优先，避免前缀互相吞掉。
+function parseModelId(id, labelMap) {
+  const raw = String(id ?? "")
+  const labels = [...(labelMap?.keys?.() ?? [])].sort((a, b) => b.length - a.length)
+  for (const label of labels) {
+    const suffix = `${LABEL_SEP}${label}`
+    if (raw.endsWith(suffix) && raw.length > suffix.length) {
+      const g = labelMap.get(label)
+      return { model: raw.slice(0, -suffix.length), gid: String(g?.gid ?? g?.name ?? "") }
+    }
+  }
+  // 老登录态存下的选择可能还是 `model#g:x` 这种，兼容一下。
+  return splitModelId(raw)
+}
+
 // 从账号里挑出这把模型该用的 key：有 gid 就用对应分组，没有就用默认那把。
 function keyForModel(groupKeys, gid, fallback) {
   const list = Array.isArray(groupKeys) ? groupKeys : []
@@ -809,6 +842,9 @@ export const _internal = {
   groupIndex,
   annotate,
   groupLabel,
+  modelIdFor,
+  labelMapOf,
+  parseModelId,
   trimRatio,
   withPrefix,
   matchMaskedKey,
@@ -1058,10 +1094,17 @@ export const StarApiPlugin = async (input, options = {}) => {
             let body = init?.body
             let explicitGroup = false
             let gidOfUsed = ""
-            if (typeof body === "string" && body.includes(GROUP_SEP)) {
+            const maybeHasGroup = typeof body === "string" && (body.includes(LABEL_SEP) || body.includes(GROUP_SEP))
+            if (maybeHasGroup) {
               try {
                 const parsed = JSON.parse(body)
-                const { model, gid } = splitModelId(parsed?.model)
+                let labelMap = null
+                if (String(parsed?.model ?? "").includes(LABEL_SEP)) {
+                  // 说明字可能只存在站点侧（老登录态没存 desc），照列模型时同样的来源补一份。
+                  const needDesc = groupKeys.some((g) => !String(g?.desc ?? "").trim())
+                  labelMap = labelMapOf(groupKeys, needDesc ? await groupDescriptions(creds, origin) : null)
+                }
+                const { model, gid } = parseModelId(parsed?.model, labelMap)
                 if (gid) {
                   explicitGroup = true
                   gidOfUsed = gid
@@ -1272,8 +1315,9 @@ export const StarApiPlugin = async (input, options = {}) => {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
             for (const model of g.models ?? []) {
               if (imageOnly?.has(model)) continue
-              const id = joinModelId(model, g.gid)
-              out[id] = modelEntry(id, `${model} · ${label}`, g.ratio)
+              // id 就是显示名：magpie 会把它当副标题，所以这里不放 #g: 这种路由后缀。
+              const id = modelIdFor(model, label)
+              out[id] = modelEntry(id, id, g.ratio)
             }
           }
           if (Object.keys(out).length > 0) return out

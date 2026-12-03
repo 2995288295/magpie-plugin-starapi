@@ -704,3 +704,24 @@ test("模型条目：倍率走 rate 字段，0 和 NaN 不写", () => {
   assert.equal("rate" in I.modelEntry("m", "m", Number.NaN), false);
   assert.equal(I.modelEntry("m#g:2", "m · x", 0.18).name, "m · 企业稳定特价分组".replace("企业稳定特价分组", "x"));
 });
+
+test("模型 id 用可读的「模型 · 分组说明」，不再带 #g: 后缀", () => {
+  assert.equal(I.modelIdFor("gpt-6.2-astra", "企业稳定特价分组"), "gpt-6.2-astra · 企业稳定特价分组");
+  assert.equal(I.modelIdFor("gpt-6.2-astra", ""), "gpt-6.2-astra");
+});
+
+test("路由能从句子里拆回模型名与分组，长说明优先", () => {
+  const keys = [
+    { gid: "enterprise_2", name: "enterprise_2", desc: "企业稳定特价分组", models: ["gpt-6.2-astra"] },
+    { gid: "enterprise_1", name: "enterprise_1", desc: "企业稳定", models: ["gpt-6.2-astra"] },
+  ];
+  const map = I.labelMapOf(keys, null);
+  assert.deepEqual(I.parseModelId("gpt-6.2-astra · 企业稳定特价分组", map), { model: "gpt-6.2-astra", gid: "enterprise_2" });
+  assert.deepEqual(I.parseModelId("gpt-6.2-astra · 企业稳定", map), { model: "gpt-6.2-astra", gid: "enterprise_1" });
+});
+
+test("路由兼容老格式与裸模型名", () => {
+  const map = I.labelMapOf([{ gid: "enterprise_2", name: "enterprise_2", desc: "企业稳定特价分组" }], null);
+  assert.deepEqual(I.parseModelId("gpt-6-astra#g:enterprise_2", map), { model: "gpt-6-astra", gid: "enterprise_2" });
+  assert.deepEqual(I.parseModelId("gpt-6-astra", map), { model: "gpt-6-astra", gid: "" });
+});
