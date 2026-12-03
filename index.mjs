@@ -501,6 +501,44 @@ async function modelsOf(key, fetchImpl, baseUrl, ua) {
   }
 }
 
+// key 被删掉/失效时自愈。
+//
+// 场景很常见：用户在面板里清理 key、点「删除」，或者站点把 key 置为停用，
+// 这时 loader 会收到 401。以前只能抛 signIn: "expired" 逼用户重新走一遍
+// 浏览器登录——但 Cookie 通常还活着，完全可以自己重建一把。
+//
+// 重建走 provisionGroups 的同一套逻辑（复用同名 key / 建新的 / 验通），
+// 结果放进进程内缓存：Bun 宿主是单进程常驻，同一账号后续请求直接命中，
+// 不必每次 401 都重建。
+const healedKeys = new Map()
+
+function healKeyId(uid, gid) {
+  return `${uid}::${gid}`
+}
+
+function cachedHeal(uid, gid) {
+  const hit = healedKeys.get(healKeyId(uid, gid))
+  if (!hit) return null
+  if (Date.now() - hit.at > 30 * 60_000) { // 半小时后重新验一次
+    healedKeys.delete(healKeyId(uid, gid))
+    return null
+  }
+  return hit.key
+}
+
+async function rebuildGroupKey({ creds, origin, gid, name, ratio, fetchImpl, baseUrl, ua, onLog }) {
+  if (!creds?.cookie) return { ok: false, reason: "没有网页登录态，无法自动重建 key" }
+  const out = await provisionGroups({
+    creds, origin, fetchImpl, baseUrl, ua,
+    groups: [{ id: gid, name, ratio }],
+    onLog,
+  })
+  const kept = out.kept?.[0]
+  if (!kept) return { ok: false, reason: out.skipped?.[0]?.why ?? "重建 key 失败" }
+  healedKeys.set(healKeyId(creds.uid, gid), { key: kept.key, at: Date.now() })
+  return { ok: true, key: kept.key, entry: kept }
+}
+
 // 探测分组：给每个分组建一把临时 key，问 /v1/models，问完立刻删掉。
 //
 // 为什么探测要用 /v1/models 而不是发一句对话：实测过账——
@@ -656,6 +694,7 @@ export const _internal = {
   joinModelId,
   keyForModel,
   provisionGroups,
+  rebuildGroupKey,
   scanGroups,
   deviceId,
   credsOf,
@@ -895,12 +934,14 @@ export const StarApiPlugin = async (input, options = {}) => {
             // 分组绑在 key 上、请求头改不了，所以「选分组」只能靠换 key 实现。
             let body = init?.body
             let explicitGroup = false
+            let gidOfUsed = ""
             if (typeof body === "string" && body.includes(GROUP_SEP)) {
               try {
                 const parsed = JSON.parse(body)
                 const { model, gid } = splitModelId(parsed?.model)
                 if (gid) {
                   explicitGroup = true
+                  gidOfUsed = gid
                   parsed.model = model
                   body = JSON.stringify(parsed)
                   const key = keyForModel(groupKeys, gid, creds.apiKey)
@@ -935,7 +976,40 @@ export const StarApiPlugin = async (input, options = {}) => {
             }
 
             if (res.status !== 401) return res
-            // 401 才可能是 key 失效；403 在 new-api 里通常是「这个模型这组不可用」。
+
+            // 401：先试自愈，别急着让用户重新登录。
+            // 认一下这次用的是哪把 key、对应哪个分组，能重建就重建再重试一次。
+            const usedKey = String(headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
+            const target =
+              groupKeys.find((g) => g.key === usedKey) ??
+              (gidOfUsed ? groupKeys.find((g) => String(g.gid) === String(gidOfUsed)) : undefined) ??
+              groupKeys[0]
+
+            if (target) {
+              let healKey = cachedHeal(creds.uid, target.gid)
+              if (!healKey) {
+                const healed = await rebuildGroupKey({
+                  creds, origin, gid: target.gid, name: target.name, ratio: target.ratio,
+                  fetchImpl: fetch, baseUrl, ua: UA,
+                  onLog: input?.magpie?.log,
+                })
+                healKey = healed.ok ? healed.key : null
+                if (!healed.ok) input?.magpie?.log?.(`key 失效且无法自动重建：${healed.reason}`)
+              }
+
+              if (healKey) {
+                const retryHeaders = new Headers(headers)
+                retryHeaders.set("authorization", `Bearer ${healKey}`)
+                const retry = await fetch(request, { ...init, body, headers: retryHeaders })
+                if (retry.status !== 401) {
+                  input?.magpie?.log?.(`key 已失效，已自动为 ${target.name} 重建一把并继续`)
+                  return retry
+                }
+                await retry.body?.cancel?.()
+              }
+            }
+
+            // 自愈也没成：这才是真要重新登录。
             const detail = await res.clone().text()
             const err = new Error(`Star API 拒绝了这把 key：${detail.slice(0, 200) || "HTTP 401"}`)
             err.signIn = "expired"

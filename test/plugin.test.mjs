@@ -510,3 +510,43 @@ test("未指定分组时撞上 503，会自动换其他分组的 key 重试", as
     globalThis.fetch = realFetch
   }
 });
+
+test("key 失效时用 Cookie 自动重建，而不是逼用户重登", async () => {
+  const realFetch = globalThis.fetch
+  let sends = 0
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    // 第一次带旧 key 打对话：401
+    if (u.includes("/chat/completions")) {
+      sends += 1
+      const auth = new Headers(init?.headers).get("authorization") ?? ""
+      if (auth.includes("sk-dead")) return new Response("expired", { status: 401 })
+      return new Response(JSON.stringify({ ok: 1 }), { status: 200 })
+    }
+    // 重建 key 的面板调用
+    if (u.endsWith("/api/token/") && init?.method === "POST") return new Response(JSON.stringify({ data: { id: 77 } }), { status: 200 })
+    if (u.endsWith("/api/token/77/key")) return new Response(JSON.stringify({ data: { key: "freshkey" } }), { status: 200 })
+    if (u.includes("/api/token/") && init?.method === "GET") return new Response(JSON.stringify({ data: { items: [] } }), { status: 200 })
+    if (u.endsWith("/v1/models")) return new Response(JSON.stringify({ data: [{ id: "m" }] }), { status: 200 })
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    const out = await plugin.auth.loader(async () => ({
+      key: "sk-dead",
+      metadata: {
+        cookie: "session=x", uid: "427",
+        groupKeys: [{ gid: "g1", name: "enterprise_1", ratio: 1, key: "sk-dead", models: ["m"] }],
+      },
+    }))
+    const res = await out.fetch("https://x.test/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-dead" },
+      body: JSON.stringify({ model: "m", messages: [] }),
+    })
+    assert.equal(res.status, 200, "自愈后应当成功")
+    assert.equal(sends, 2, "应当重试一次")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+});
