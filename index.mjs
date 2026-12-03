@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 // Star API（飓星API）—— magpie 供应商插件
 //
 // 站点是 new-api 系面板（token.stellaisle.com），两套鉴权并存：
@@ -21,7 +22,14 @@ import { captureLogin } from "./browser.mjs"
 
 const PROVIDER = "starapi"
 const SITE = "https://token.stellaisle.com"
-const VERSION = "0.1.0"
+// 版本号只从 package.json 读一处，避免和 npm 上发布的版本对不上。
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version ?? "0.0.0"
+  } catch {
+    return "0.0.0"
+  }
+})()
 const UA = `magpie-plugin-starapi/${VERSION}`
 const LIMIT = { context: 200000, output: 32000 }
 
@@ -692,6 +700,7 @@ async function provisionGroups({ creds, origin, fetchImpl, baseUrl, groups, ua, 
 }
 
 export const _internal = {
+  VERSION,
   modelEntry,
   fetchPlaza,
   groupIndex,

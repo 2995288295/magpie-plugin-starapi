@@ -7,6 +7,13 @@
 
 （暂无）
 
+## [0.6.2] - 2026-12-03
+
+### Fixed
+
+- 版本号从 `package.json` 单一读取，不再在 `index.mjs` 里手写。此前 UA 与 `x-magpie-plugin` 头一直上报 `starapi/0.1.0`，与 npm 上的版本号不一致，插件卡片因此显示 v0.1.0。
+- 新增测试：`_internal.VERSION` 必须等于 `package.json.version`。
+
 ## [0.6.1] - 2026-12-03
 
 ### Changed

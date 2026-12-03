@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import test from "node:test"
 import assert from "node:assert/strict"
 
@@ -612,4 +613,11 @@ test("用量面板里能直接看到签到锁着的原因", async () => {
   } finally {
     globalThis.fetch = realFetch
   }
+});
+
+test("插件上报的版本号与 package.json 一致", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const mod = await import("../index.mjs?versioncheck");
+  assert.match(mod._internal.VERSION, /^\d+\.\d+\.\d+/);
+  assert.equal(mod._internal.VERSION, pkg.version, "index.mjs 的 VERSION 必须跟 package.json 同步");
 });
