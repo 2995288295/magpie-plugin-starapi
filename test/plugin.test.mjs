@@ -550,3 +550,66 @@ test("key 失效时用 Cookie 自动重建，而不是逼用户重登", async ()
     globalThis.fetch = realFetch
   }
 });
+
+test("探测可以并发跑，且每个分组的临时 key 都被删掉", async () => {
+  const deleted = []
+  const made = []
+  let n = 0
+  let live = 0
+  let peak = 0
+  const call = async (path, opts = {}) => {
+    if (path === "/api/token/" && opts.method === "POST") {
+      live += 1
+      peak = Math.max(peak, live)
+      const id = 500 + ++n
+      made.push({ id, group: opts.body.group })
+      return { ok: true, data: { id } }
+    }
+    if (path.endsWith("/key")) return { ok: true, data: { key: "k".repeat(48) } }
+    if (opts.method === "DELETE") {
+      live -= 1
+      deleted.push(Number(path.split("/").pop()))
+      return { ok: true, data: null }
+    }
+    return { ok: true, data: null }
+  }
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ data: [{ id: "m" }] }) })
+
+  const out = await I.scanGroups({
+    baseUrl: "https://x/v1", ua: "ua", gapMs: 0, concurrency: 3, panelImpl: call, fetchImpl,
+    groups: ["a", "b", "c", "d", "e"].map((name) => ({ name, ratio: 1 })),
+  })
+
+  assert.equal(out.catalog.length, 5)
+  assert.deepEqual(deleted.sort((x, y) => x - y), made.map((m) => m.id).sort((x, y) => x - y))
+  assert.ok(peak > 1 && peak <= 3, `并发数应为 2~3，实际 ${peak}`)
+});
+
+test("用量面板里能直接看到签到锁着的原因", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.endsWith("/api/user/self")) {
+      return new Response(JSON.stringify({ data: { quota: 500000, used_quota: 1000000, request_count: 3, group: "default", email: "a@b.c" } }), { status: 200 })
+    }
+    if (u.endsWith("/api/user/checkin")) {
+      return new Response(JSON.stringify({ data: { enabled: true, recharged: false, checked_today: false, daily_cents: 0 } }), { status: 200 })
+    }
+    if (u.endsWith("/api/status")) {
+      return new Response(JSON.stringify({ data: { quota_per_unit: 500000, quota_display_type: "CNY" } }), { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    const out = await plugin.auth.usage(async () => ({
+      key: "sk-x",
+      metadata: { cookie: "session=x", uid: "1", email: "a@b.c", group: "default" },
+    }))
+    const sign = (out.windows ?? []).find((w) => w.name === "每日签到")
+    assert.ok(sign, "应当有一条签到状态")
+    assert.match(sign.display, /未充值.*未解锁/)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+});

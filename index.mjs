@@ -545,22 +545,19 @@ async function rebuildGroupKey({ creds, origin, gid, name, ratio, fetchImpl, bas
 // 建 key、删 key、查 /v1/models 三项的配额变化精确为 0；
 // 而一次 200 token 的真实对话要 0.0009~0.0059 元（视模型而定）。
 // 所以探测全程不产生费用，探测完账号里也不会多出任何 key。
-async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, ua, onLog, gapMs = 400, panelImpl }) {
+async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, ua, onLog, gapMs = 150, concurrency = 3, panelImpl }) {
   const log = typeof onLog === "function" ? onLog : () => {}
-  // 注入点：单测要能在不碰真面板的前提下验证「探测完一定删 key」。
   const call = typeof panelImpl === "function" ? panelImpl : (path, opts) => panel(creds, path, { ...opts, origin })
+
+  const list = (Array.isArray(groups) ? groups : []).filter((g) => String(g?.name ?? "").trim())
   const catalog = []
   const failed = []
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
-  let first = true
-  for (const g of Array.isArray(groups) ? groups : []) {
-    const name = String(g?.name ?? "").trim()
-    if (!name) continue
-
-    // 分组之间留间隔：连着打会让面板开始回空响应（实测）。
-    if (!first) await new Promise((r) => setTimeout(r, gapMs))
-    first = false
-
+  // 一个分组的完整探测：建 → 取明文 → 问模型 → 删。
+  // 删放在 finally 里，任何一步失败都不会把 key 留在账号里。
+  async function scanOne(g) {
+    const name = String(g.name).trim()
     const made = await call("/api/token/", {
       method: "POST",
       body: {
@@ -576,7 +573,7 @@ async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, u
     })
     if (!made.ok) {
       failed.push({ name, why: made.message || `HTTP ${made.status}` })
-      continue
+      return
     }
 
     const id = made.data?.id
@@ -585,7 +582,7 @@ async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, u
       const raw = String(reveal.data?.key ?? "").trim()
       if (!raw || looksMasked(raw)) {
         failed.push({ name, why: "面板没有回明文 key" })
-        continue
+        return
       }
       const models = await modelsOf(withPrefix(raw), fetchImpl, baseUrl, ua)
       catalog.push({ gid: String(g.id ?? name), name, ratio: Number(g.ratio ?? 0), models })
@@ -594,6 +591,18 @@ async function scanGroups({ creds, origin, fetchImpl = fetch, baseUrl, groups, u
       await call(`/api/token/${id}`, { method: "DELETE" })
     }
   }
+
+  // 小并发跑：站点对连续请求敏感（串行 23 个要 25 秒），但并发太高会被限流回空 body。
+  // 3 路 + 每路之间留一点间隔，实测既不触发限流，又把时间压到一半以下。
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(concurrency, list.length) }, async () => {
+    while (cursor < list.length) {
+      const g = list[cursor++]
+      await scanOne(g)
+      if (cursor < list.length) await wait(gapMs)
+    }
+  })
+  await Promise.all(workers)
 
   return { catalog, failed }
 }
@@ -1024,7 +1033,13 @@ export const StarApiPlugin = async (input, options = {}) => {
         if (!creds.token && !creds.cookie) {
           return { error: "该账号只有 API key，读不到额度；用浏览器登录或访问令牌可以看到", windows: [] }
         }
-        const [self, status] = await Promise.all([panel(creds, "/api/user/self", { origin }), publicStatus(origin)])
+        // 顺带把签到状态读出来放进面板：不然用户要等到点一次签到时，
+        // 才知道这个月的签到还锁着（站点规则：本月充值任意金额才解锁）。
+        const [self, status, checkin] = await Promise.all([
+          panel(creds, "/api/user/self", { origin }),
+          publicStatus(origin),
+          creds.cookie ? panel(creds, "/api/user/checkin", { origin }) : Promise.resolve(null),
+        ])
         if (!self.ok) {
           return { error: `读取账号信息失败：${self.message || `HTTP ${self.status}`}`, windows: [] }
         }
@@ -1048,6 +1063,17 @@ export const StarApiPlugin = async (input, options = {}) => {
             aside: true,
             ...(until > 0 ? { runsOutAt: new Date(until * 1000).toISOString() } : {}),
           })
+        }
+
+        // 签到状态单独一条：已签到 / 待签到 / 未解锁 / 关闭
+        const ci = checkin?.ok ? checkin.data : null
+        if (ci) {
+          let display
+          if (ci.enabled === false) display = "站点已关闭签到"
+          else if (ci.checked_today) display = `今日已签到${Number(ci.daily_cents ?? 0) > 0 ? ` · +${fmtMoney(Number(ci.daily_cents) / 100, status)}` : ""}`
+          else if (ci.recharged === false) display = "本月未充值，签到未解锁"
+          else display = "今日待签到"
+          windows.push({ name: "每日签到", display, aside: true })
         }
 
         const out = {
