@@ -21,9 +21,21 @@
     "magpie-plugin"
   ],
   "license": "MIT",
+  "author": "2995288295",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2995288295/magpie-plugin-starapi.git"
+  },
+  "homepage": "https://github.com/2995288295/magpie-plugin-starapi#readme",
+  "bugs": {
+    "url": "https://github.com/2995288295/magpie-plugin-starapi/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "magpie": {
     "name": "Star API 飓星",
-    "icon": "https://token.stellaisle.com/logo.svg",
+    "icon": "https://raw.githubusercontent.com/2995288295/magpie-plugin-starapi/main/icon.svg",
     "maxConcurrency": 4,
     "summary": {
       "en": "Star API (token.stellaisle.com) — new-api panel: chat via OpenAI-compatible /v1, wallet balance, and the daily check-in that unlocks with a top-up.",

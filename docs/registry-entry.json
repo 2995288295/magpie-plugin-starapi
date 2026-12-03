@@ -1,0 +1,10 @@
+{
+  "package": "magpie-plugin-starapi",
+  "name": "Star API 飓星",
+  "icon": "https://raw.githubusercontent.com/2995288295/magpie-plugin-starapi/main/icon.svg",
+  "providers": ["starapi"],
+  "summary": {
+    "en": "Star API (token.stellaisle.com) — a new-api relay: OpenAI-compatible chat with per-group model routing, wallet balance, and the daily check-in the panel unlocks after a top-up.",
+    "zh": "Star API 飓星（token.stellaisle.com）—— new-api 中转站：OpenAI 兼容对话并按分组路由模型、钱包余额与赠金，以及需要充值解锁的每日签到。"
+  }
+}

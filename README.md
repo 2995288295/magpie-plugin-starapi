@@ -2,9 +2,18 @@
 
 [magpie](https://usemagpie.ai) 的供应商插件，接 **Star API（飓星API）· `token.stellaisle.com`**。一个插件管三件事：
 
-- **对话** — 走 `/v1` 的 OpenAI 兼容接口，模型清单自动同步
-- **额度** — 钱包余额、赠金余额（带到期日）、累计消费与请求次数
+- **对话** — 走 `/v1` 的 OpenAI 兼容接口，模型清单自动同步，按分组路由
+- **额度** — 钱包余额、赠金余额（带到期日）、累计消费与请求次数、每日签到状态
 - **签到** — 面板的每日签到，钱直接进钱包余额
+
+```sh
+magpie plugin add magpie-plugin-starapi
+magpie plugin login starapi
+```
+
+也可以在浏览器里点：`magpie://plugin?name=magpie-plugin-starapi`
+
+> 只针对 `token.stellaisle.com` 这一个站。其它 new-api 中转站可以照这个插件的思路改，但分组名、签到接口、权限都要重新核对。
 
 ## 为什么这个站值得单独写插件
 
@@ -80,10 +89,12 @@ POST /api/token/batch/keys        # 批量版，body {ids:[...]}
 ## 装
 
 ```sh
-magpie plugin add ./                        # 本地目录（开发时）
-magpie plugin add magpie-plugin-starapi     # 发布到 npm 后
+magpie plugin add magpie-plugin-starapi   # 从 npm
+magpie plugin add ./                      # 本地目录（改代码时）
 magpie plugin login starapi
 ```
+
+装完在 magpie 的「供应商」里就能看到 **Star API 飓星**。
 
 ## 两种登录方式
 
