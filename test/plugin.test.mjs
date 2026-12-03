@@ -727,3 +727,37 @@ test("路由兼容老格式与裸模型名", () => {
   assert.deepEqual(I.parseModelId("gpt-6-astra#g:enterprise_2", map), { model: "gpt-6-astra", gid: "enterprise_2" });
   assert.deepEqual(I.parseModelId("gpt-6-astra", map), { model: "gpt-6-astra", gid: "" });
 });
+
+test("刷新模型：401 判定为 key 失效，不是分组没模型", async () => {
+  const fake = async () => ({ status: 401, ok: false });
+  const r = await I.probeModels("sk-x", fake, "https://x/v1", "UA");
+  assert.deepEqual(r, { ok: false, dead: true, models: [] });
+});
+
+test("刷新模型：限流返回空 body 时不算成功，调用方会退回快照", async () => {
+  const fake = async () => ({ status: 429, ok: false });
+  const r = await I.probeModels("sk-x", fake, "https://x/v1", "UA");
+  assert.deepEqual(r, { ok: false, dead: false, models: [] });
+
+  const empty = async () => ({ status: 200, ok: true, json: async () => ({ data: [] }) });
+  const r2 = await I.probeModels("sk-x", empty, "https://x/v1", "UA");
+  assert.equal(r2.ok, false, "空列表不算刷新成功，否则会把整份列表刷空");
+});
+
+test("刷新模型：网络异常不抛，安静地退回快照", async () => {
+  const boom = async () => {
+    throw new Error("offline");
+  };
+  const r = await I.probeModels("sk-x", boom, "https://x/v1", "UA");
+  assert.deepEqual(r, { ok: false, dead: false, models: [] });
+});
+
+test("刷新模型：拿到列表就是可用结果", async () => {
+  const fake = async () => ({
+    status: 200,
+    ok: true,
+    json: async () => ({ data: [{ id: "gpt-6.2-astra" }, { id: "gpt-6.2-sol" }] }),
+  });
+  const r = await I.probeModels("sk-x", fake, "https://x/v1", "UA");
+  assert.deepEqual(r, { ok: true, dead: false, models: ["gpt-6.2-astra", "gpt-6.2-sol"] });
+});

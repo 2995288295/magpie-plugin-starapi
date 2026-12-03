@@ -649,6 +649,42 @@ async function modelsOf(key, fetchImpl, baseUrl, ua) {
   }
 }
 
+// 和 modelsOf 的区别：能分清「这个分组真的没有模型」和「这次没查成」。
+// 前者是站点侧的事实，后者只说明网络/限流抖动——刷新列表时这两种必须区别对待，
+// 否则一次限流就会把整份列表刷空（踩过）。
+async function probeModels(key, fetchImpl, baseUrl, ua) {
+  try {
+    const res = await fetchImpl(`${baseUrl}/models`, {
+      headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+    })
+    if (res.status === 401) return { ok: false, dead: true, models: [] }
+    if (!res.ok) return { ok: false, dead: false, models: [] }
+    const body = await res.json().catch(() => null)
+    const models = Array.isArray(body?.data) ? body.data.map((m) => String(m?.id ?? "")).filter(Boolean) : []
+    return { ok: models.length > 0, dead: false, models }
+  } catch {
+    return { ok: false, dead: false, models: [] }
+  }
+}
+
+// 分组当前的模型列表。10 分钟缓存；查不成返回 null，调用方退回登录时存的快照。
+// /v1/models 免费（实测连查不消耗配额），所以可以放心定期刷。
+async function liveModelsOf(g, origin, onDead) {
+  const key = `models:${origin}:${String(g?.gid ?? "")}:${String(g?.key ?? "").slice(-8)}`
+  return memo(
+    key,
+    600_000,
+    async () => {
+      const r = await probeModels(g.key, fetch, apiBaseOf(origin), UA)
+      if (r.ok) return { models: r.models }
+      // key 死了要单独说一声，但别每次列模型都喊：这一层有 60 秒冷却。
+      if (r.dead) onDead?.(g)
+      return null
+    },
+    { emptyTtlMs: 60_000 },
+  )
+}
+
 // key 被删掉/失效时自愈。
 //
 // 场景很常见：用户在面板里清理 key、点「删除」，或者站点把 key 置为停用，
@@ -851,6 +887,8 @@ export const _internal = {
   annotate,
   groupLabel,
   modelIdFor,
+  probeModels,
+  liveModelsOf,
   labelMapOf,
   parseModelId,
   trimRatio,
@@ -1319,9 +1357,23 @@ export const StarApiPlugin = async (input, options = {}) => {
           if (groupKeys.some((g) => !String(g?.desc ?? "").trim())) {
             descMap = await groupDescriptions(creds, origin)
           }
+          // 顺手把每个分组的模型列表刷一遍（3 路并发）。站点上新模型能自动出现，
+          // 死 key 也能当场发现；查不成就退回登录时的快照，绝不让列表变空。
+          const live = new Map()
+          const onDead = (g) =>
+            input?.magpie?.log?.(`${g.name} 的 key 已失效，列表沿用上次的；下次请求会自动重建`)
+          for (let i = 0; i < groupKeys.length; i += 3) {
+            const slice = groupKeys.slice(i, i + 3)
+            const got = await Promise.all(slice.map((g) => liveModelsOf(g, origin, onDead)))
+            slice.forEach((g, n) => {
+              const hit = got[n]
+              if (hit?.models?.length) live.set(g.gid, hit.models)
+            })
+          }
+
           for (const g of groupKeys) {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
-            for (const model of g.models ?? []) {
+            for (const model of live.get(g.gid) ?? g.models ?? []) {
               if (imageOnly?.has(model)) continue
               // 主标题是模型名，副标题（magpie 把 id 当副标题）是「模型 · 分组说明」。
               const id = modelIdFor(model, label)
