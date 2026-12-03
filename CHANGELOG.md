@@ -7,6 +7,16 @@
 
 （暂无）
 
+## [0.4.1] - 2026-12-03
+
+### Fixed
+
+- 生图模型（`gpt-image-2.5-flare` / `-sunburst`）不再出现在聊天模型列表里。它们声明了 `image-generation` 端点，拿去调 `/v1/chat/completions` 必然 400「This model is not supported on the Chat Completions endpoint」。模型数 46 → 42。
+
+### Added
+
+- 未指定分组时撞上 `503 model_not_found`，自动换其余分组的 key 再试一次，并记一条日志说明切到了哪组。
+
 ## [0.4.0] - 2026-12-03
 
 登录改成「探测 → 开通」两段式，探测阶段建出来的 key 全部删除。

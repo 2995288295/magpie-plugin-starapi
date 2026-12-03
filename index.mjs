@@ -176,6 +176,36 @@ async function publicModels(origin) {
   }
 }
 
+// 哪些模型不能拿来聊天。
+//
+// /v1/models 会把这些也列出来（它们声明了 image-generation 端点），
+// 但拿去调 /v1/chat/completions 必然 400：
+//   "This model is not supported on the Chat Completions endpoint"
+// 所以列模型时要把它们剔掉——列出来只会让人点出一个错。
+//
+// /api/pricing 公共可读且免费，缓存 10 分钟，避免每次列模型都多打一次请求。
+let imageOnlyCache = { at: 0, set: null }
+async function imageOnlyModels(origin) {
+  if (imageOnlyCache.set && Date.now() - imageOnlyCache.at < 600_000) return imageOnlyCache.set
+  try {
+    const res = await fetch(`${origin}/api/pricing`, { headers: { "user-agent": UA } })
+    if (!res.ok) return imageOnlyCache.set
+    const rows = (await res.json())?.data
+    if (!Array.isArray(rows)) return imageOnlyCache.set
+    const set = new Set(
+      rows
+        .filter((r) => Array.isArray(r?.supported_endpoint_types) && r.supported_endpoint_types.includes("image-generation"))
+        .map((r) => String(r.model_name ?? ""))
+        .filter(Boolean),
+    )
+    imageOnlyCache = { at: Date.now(), set }
+    return set
+  } catch {
+    // 拿不到就不过滤——宁可多列，也不要凭猜测删掉用户能用的模型
+    return imageOnlyCache.set
+  }
+}
+
 function money(quota, status) {
   const per = Number(status?.quota_per_unit) || 500000
   const rate = Number(status?.usd_exchange_rate) || 1
@@ -631,6 +661,7 @@ export const _internal = {
   credsOf,
   panel,
   publicModels,
+  imageOnlyModels,
   money,
   symbolOf,
   fmtMoney,
@@ -863,11 +894,13 @@ export const StarApiPlugin = async (input, options = {}) => {
             // 模型 id 带 #分组号时，剥掉后缀换回真模型名，并换成该分组那把 key。
             // 分组绑在 key 上、请求头改不了，所以「选分组」只能靠换 key 实现。
             let body = init?.body
+            let explicitGroup = false
             if (typeof body === "string" && body.includes(GROUP_SEP)) {
               try {
                 const parsed = JSON.parse(body)
                 const { model, gid } = splitModelId(parsed?.model)
                 if (gid) {
+                  explicitGroup = true
                   parsed.model = model
                   body = JSON.stringify(parsed)
                   const key = keyForModel(groupKeys, gid, creds.apiKey)
@@ -878,7 +911,29 @@ export const StarApiPlugin = async (input, options = {}) => {
               }
             }
 
-            const res = await fetch(request, { ...init, body, headers })
+            let res = await fetch(request, { ...init, body, headers })
+
+            // 同一个模型在别的分组里可能有渠道。用户点了某组的模型却撞上 503，
+            // 与其让他自己猜，不如拿其余分组的 key 挨个再试一次。
+            // 只在「这次没指定分组」时重试：指定了就是用户明确要那组，别自作主张。
+            if (res.status === 503 && !explicitGroup && groupKeys.length > 1) {
+              const peek = await res.clone().text()
+              if (peek.includes("model_not_found") || peek.includes("No available channel")) {
+                for (const g of groupKeys) {
+                  if (g.key === headers.get("authorization")?.replace(/^Bearer /i, "")) continue
+                  const retryHeaders = new Headers(headers)
+                  retryHeaders.set("authorization", `Bearer ${g.key}`)
+                  const retry = await fetch(request, { ...init, body, headers: retryHeaders })
+                  if (retry.status !== 503) {
+                    input?.magpie?.log?.(`这个模型在 ${g.name} 组有渠道，已自动切过去`)
+                    res = retry
+                    break
+                  }
+                  await retry.body?.cancel?.()
+                }
+              }
+            }
+
             if (res.status !== 401) return res
             // 401 才可能是 key 失效；403 在 new-api 里通常是「这个模型这组不可用」。
             const detail = await res.clone().text()
@@ -989,9 +1044,11 @@ export const StarApiPlugin = async (input, options = {}) => {
         const groupKeys = Array.isArray(creds.groupKeys) ? creds.groupKeys : []
         if (groupKeys.length > 0) {
           const out = {}
+          const imageOnly = await imageOnlyModels(origin)
           for (const g of groupKeys) {
             const ratio = trimRatio(g.ratio)
             for (const model of g.models ?? []) {
+              if (imageOnly?.has(model)) continue
               const id = joinModelId(model, g.gid)
               out[id] = modelEntry(id, `${g.name}${ratio ? ` ×${ratio}` : ""} · ${model}`)
             }

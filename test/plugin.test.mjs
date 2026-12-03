@@ -455,3 +455,58 @@ test("探测的 key 取不回明文时，仍然删掉再报错", async () => {
   assert.equal(out.failed[0].name, "masked")
   assert.deepEqual(deleted, [300]);
 });
+
+test("生图模型不会出现在聊天模型列表里", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/pricing")) {
+      return new Response(JSON.stringify({
+        data: [
+          { model_name: "gpt-6-astra", supported_endpoint_types: ["openai"] },
+          { model_name: "gpt-image-2.5-flare", supported_endpoint_types: ["image-generation", "openai"] },
+        ],
+      }), { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    const set = await I.imageOnlyModels("https://x.test")
+    assert.deepEqual([...set], ["gpt-image-2.5-flare"])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+});
+
+test("未指定分组时撞上 503，会自动换其他分组的 key 重试", async () => {
+  const realFetch = globalThis.fetch
+  const tried = []
+  globalThis.fetch = async (url, init) => {
+    const auth = new Headers(init?.headers).get("authorization") ?? ""
+    tried.push(auth)
+    // 只有 enterprise_2 那把能跑通
+    if (auth.includes("sk-good")) return new Response(JSON.stringify({ ok: 1 }), { status: 200 })
+    return new Response(JSON.stringify({ error: { code: "model_not_found", message: "No available channel" } }), { status: 503 })
+  }
+  try {
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    const out = await plugin.auth.loader(async () => ({
+      key: "sk-bad",
+      metadata: {
+        cookie: "session=x", uid: "427",
+        groupKeys: [
+          { gid: "g1", name: "enterprise_1", ratio: 1, key: "sk-bad", models: ["m"] },
+          { gid: "g2", name: "enterprise_2", ratio: 0.18, key: "sk-good", models: ["m"] },
+        ],
+      },
+    }))
+    const res = await out.fetch("https://x/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-bad" },
+      body: JSON.stringify({ model: "m", messages: [] }),
+    })
+    assert.equal(res.status, 200)
+    assert.ok(tried.length >= 2, "应该重试过")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+});
