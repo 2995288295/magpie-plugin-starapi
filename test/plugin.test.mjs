@@ -478,13 +478,13 @@ test("生图模型不会出现在聊天模型列表里", async () => {
   }
 });
 
-test("未指定分组时撞上 503，会自动换其他分组的 key 重试", async () => {
+test("倍率最低的组先试，没渠道就换下一组", async () => {
   const realFetch = globalThis.fetch
   const tried = []
   globalThis.fetch = async (url, init) => {
     const auth = new Headers(init?.headers).get("authorization") ?? ""
     tried.push(auth)
-    // 只有 enterprise_2 那把能跑通
+    // 便宜的那组（enterprise_2）没渠道，贵的（enterprise_1）才有
     if (auth.includes("sk-good")) return new Response(JSON.stringify({ ok: 1 }), { status: 200 })
     return new Response(JSON.stringify({ error: { code: "model_not_found", message: "No available channel" } }), { status: 503 })
   }
@@ -495,8 +495,8 @@ test("未指定分组时撞上 503，会自动换其他分组的 key 重试", as
       metadata: {
         cookie: "session=x", uid: "427",
         groupKeys: [
-          { gid: "g1", name: "enterprise_1", ratio: 1, key: "sk-bad", models: ["m"] },
-          { gid: "g2", name: "enterprise_2", ratio: 0.18, key: "sk-good", models: ["m"] },
+          { gid: "g1", name: "enterprise_1", ratio: 1, key: "sk-good", models: ["m"] },
+          { gid: "g2", name: "enterprise_2", ratio: 0.18, key: "sk-bad", models: ["m"] },
         ],
       },
     }))
@@ -891,4 +891,53 @@ test("新的模型 id：模型@分组号，分组中文名走 tag", () => {
   assert.equal(e.name, "gpt-6.2-astra", "主标题只有模型名");
   assert.equal(e.tag, "企业稳定特价", "tag 去掉「分组」二字并截到 16 字");
   assert.equal(e.rate, 0.18);
+});
+
+test("候选分组按倍率升序，优先只试含该模型的组", () => {
+  const gk = [
+    { gid: "a", name: "A", ratio: 1, models: ["m"] },
+    { gid: "b", name: "B", ratio: 0.18, models: ["m"] },
+    { gid: "c", name: "C", ratio: 0.3, models: ["other"] },
+  ]
+  assert.deepEqual(I.groupsForModel("m", gk).map((g) => g.gid), ["b", "a"])
+  // 谁都没记录这个模型时，退回全部分组，仍然便宜的在前
+  assert.deepEqual(I.groupsForModel("zzz", gk).map((g) => g.gid), ["b", "c", "a"])
+});
+
+test("同一个模型只列一条，倍率取最低的那组", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/api/pricing")) return new Response(JSON.stringify({ data: [] }), { status: 200 })
+    // 查询失败就让列表退回登录时的快照
+    if (u.includes("/v1/models")) return new Response(JSON.stringify({ data: [] }), { status: 200 })
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    I.clearMemos()
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    // provider.models 收到的 auth 是「登录态对象」，不是 loader 里那个 getAuth 函数
+    const out = await plugin.provider.models({}, {
+      auth: {
+        key: "sk-a",
+        metadata: {
+          cookie: "session=x", uid: "427",
+          groupKeys: [
+            { gid: "e1", name: "enterprise_1", ratio: 1, key: "sk-1", models: ["gpt-6.2-astra", "only-here"] },
+            { gid: "e2", name: "enterprise_2", desc: "企业稳定特价分组", ratio: 0.18, key: "sk-2", models: ["gpt-6.2-astra"] },
+          ],
+        },
+      },
+    })
+    // 分组不进 id：同一个模型只出现一次，id 就是模型名本身
+    assert.deepEqual(Object.keys(out).sort(), ["gpt-6.2-astra", "only-here"])
+    const astra = out["gpt-6.2-astra"]
+    assert.equal(astra.id, "gpt-6.2-astra")
+    assert.equal(astra.name, "gpt-6.2-astra")
+    assert.equal(astra.rate, 0.18)
+    assert.equal(astra.tag, "企业稳定特价")
+  } finally {
+    globalThis.fetch = realFetch
+    I.clearMemos()
+  }
 });

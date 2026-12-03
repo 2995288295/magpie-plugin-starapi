@@ -560,6 +560,10 @@ function trimRatio(r) {
 // 我们在 fetch 里剥掉后缀、换成该分组那把 key，就能做到「选了哪个分组就走哪个分组」。
 const GROUP_SEP = "#g:"
 
+// 这些状态说明「这组没渠道 / 没权限 / 被限流 / 上游挂了」，换一组还有救。
+// 400（请求本身错）、401（登录态）、402（余额）换组也没用，直接给用户看。
+const SWITCHABLE_STATUS = new Set([403, 404, 409, 429, 500, 502, 503, 504])
+
 function splitModelId(id) {
   const raw = String(id ?? "")
   const at = raw.lastIndexOf(GROUP_SEP)
@@ -632,6 +636,14 @@ function keyForModel(groupKeys, gid, fallback) {
     if (hit?.key) return hit.key
   }
   return fallback
+}
+
+// 一个模型可能好几个分组都有。倍率越低越便宜、也越容易断，所以按倍率升序排：
+// 先试最省的，跑不通再往上走。都没记录时退回全部分组（涨价的最后才试）。
+function groupsForModel(model, groupKeys, limit = 4) {
+  const sorted = [...groupKeys].sort((a, b) => (Number(a.ratio) || 1e9) - (Number(b.ratio) || 1e9))
+  const hit = sorted.filter((g) => Array.isArray(g.models) && g.models.includes(model))
+  return (hit.length > 0 ? hit : sorted).slice(0, limit)
 }
 
 function matchMaskedKey(keys, plainKey) {
@@ -1008,6 +1020,7 @@ export const _internal = {
   splitModelId,
   joinModelId,
   keyForModel,
+  groupsForModel,
   provisionGroups,
   rebuildGroupKey,
   scanGroups,
@@ -1246,74 +1259,50 @@ export const StarApiPlugin = async (input, options = {}) => {
             const headers = new Headers(init?.headers)
             headers.set("x-magpie-plugin", `starapi/${VERSION}`)
 
-            // 模型 id 带 #分组号时，剥掉后缀换回真模型名，并换成该分组那把 key。
-            // 分组绑在 key 上、请求头改不了，所以「选分组」只能靠换 key 实现。
+            // 列表里一个模型只有一条，分组不在 id 里。这里按倍率挑候选分组逐个试：
+            // 先试最便宜的，没渠道再往上走。老 id（「模型 · 说明」/「模型#g:分组」）
+            // 仍然认，那种情况只走用户指定的那一组，不自作主张换。
             let body = init?.body
-            let explicitGroup = false
-            let gidOfUsed = ""
-            const atHint =
-              typeof body === "string" &&
-              groupKeys.some((g) => body.includes(`${AT_SEP}${String(g.gid ?? g.name)}`))
-            const maybeHasGroup =
-              typeof body === "string" && (atHint || body.includes(LABEL_SEP) || body.includes(GROUP_SEP))
-            if (maybeHasGroup) {
+            let plan = []
+            if (typeof body === "string" && groupKeys.length > 0) {
               try {
                 const parsed = JSON.parse(body)
-                let labelMap = null
-                if (String(parsed?.model ?? "").includes(LABEL_SEP)) {
-                  // 说明字可能只存在站点侧（老登录态没存 desc），照列模型时同样的来源补一份。
-                  const needDesc = groupKeys.some((g) => !String(g?.desc ?? "").trim())
-                  labelMap = labelMapOf(groupKeys, needDesc ? await groupDescriptions(creds, origin) : null)
-                }
-                const { model, gid } = parseAtModelId(parsed?.model, groupKeys) ?? parseModelId(parsed?.model, labelMap)
-                if (gid) {
-                  explicitGroup = true
-                  gidOfUsed = gid
-                  parsed.model = model
+                const id = String(parsed?.model ?? "")
+                const legacy =
+                  id.includes(AT_SEP) || id.includes(LABEL_SEP) || id.includes(GROUP_SEP)
+                    ? parseAtModelId(id, groupKeys) ??
+                      parseModelId(
+                        id,
+                        labelMapOf(
+                          groupKeys,
+                          groupKeys.some((g) => !String(g?.desc ?? "").trim())
+                            ? await groupDescriptions(creds, origin)
+                            : null,
+                        ),
+                      )
+                    : null
+                if (legacy?.gid) {
+                  const hit = groupKeys.find((g) => String(g.gid) === String(legacy.gid))
+                  parsed.model = legacy.model
                   body = JSON.stringify(parsed)
-                  const key = keyForModel(groupKeys, gid, creds.apiKey)
-                  if (key) headers.set("authorization", `Bearer ${key}`)
+                  plan = [
+                    {
+                      gid: legacy.gid,
+                      name: hit?.name ?? "",
+                      ratio: hit?.ratio,
+                      desc: hit?.desc,
+                      key: keyForModel(groupKeys, legacy.gid, creds.apiKey),
+                    },
+                  ]
+                } else if (id) {
+                  plan = groupsForModel(id, groupKeys)
                 }
               } catch {
                 // body 不是 JSON 就原样放过，让厂商自己报错
               }
             }
 
-            let res = await fetch(request, { ...init, body, headers })
-
-            // 同一个模型在别的分组里可能有渠道。用户点了某组的模型却撞上 503，
-            // 与其让他自己猜，不如拿其余分组的 key 挨个再试一次。
-            // 只在「这次没指定分组」时重试：指定了就是用户明确要那组，别自作主张。
-            if (res.status === 503 && !explicitGroup && groupKeys.length > 1) {
-              const peek = await res.clone().text()
-              if (peek.includes("model_not_found") || peek.includes("No available channel")) {
-                for (const g of groupKeys) {
-                  if (g.key === headers.get("authorization")?.replace(/^Bearer /i, "")) continue
-                  const retryHeaders = new Headers(headers)
-                  retryHeaders.set("authorization", `Bearer ${g.key}`)
-                  const retry = await fetch(request, { ...init, body, headers: retryHeaders })
-                  if (retry.status !== 503) {
-                    input?.magpie?.log?.(`这个模型在 ${g.name} 组有渠道，已自动切过去`)
-                    res = retry
-                    break
-                  }
-                  await retry.body?.cancel?.()
-                }
-              }
-            }
-
-            // 429/5xx：先退避一次再试。中转站被限流是常事，
-            // 一次重试能救掉大部分偶发失败，比让用户看到红字强。
-            if (res.status === 429 || res.status >= 500) {
-              const wait = retryDelayMs(res)
-              await res.body?.cancel?.()
-              input?.magpie?.log?.(`上游返回 HTTP ${res.status}，${wait} 毫秒后重试一次`)
-              await sleep(wait)
-              res = await fetch(request, { ...init, body, headers })
-            }
-
-            // 收尾都要过这一道：失败就把英文翻成人话，别让用户对着 new_api_error 发呆。
-            // 自愈那条路径也要走这里，否则重建 key 之后再撞 503 又是英文。
+            // 失败也要说人话：英文 new_api_error 用户看不懂。
             const explainResponse = async (response) => {
               if (response.status < 400) return response
               const detail = await response.clone().text()
@@ -1329,43 +1318,65 @@ export const StarApiPlugin = async (input, options = {}) => {
               )
             }
 
-            if (res.status !== 401) return explainResponse(res)
+            const attempts = plan.length > 0 ? plan : [{ gid: "", name: "", key: "" }]
+            let res = null
+            let healed = false
 
-            // 401：先试自愈，别急着让用户重新登录。
-            // 认一下这次用的是哪把 key、对应哪个分组，能重建就重建再重试一次。
-            const usedKey = String(headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
-            const target =
-              groupKeys.find((g) => g.key === usedKey) ??
-              (gidOfUsed ? groupKeys.find((g) => String(g.gid) === String(gidOfUsed)) : undefined) ??
-              groupKeys[0]
+            for (let i = 0; i < attempts.length; i += 1) {
+              const g = attempts[i]
+              const useHeaders = new Headers(headers)
+              if (g.key) useHeaders.set("authorization", `Bearer ${g.key}`)
 
-            if (target) {
-              let healKey = cachedHeal(creds.uid, target.gid)
-              if (!healKey) {
-                const healed = await rebuildGroupKey({
-                  creds, origin, gid: target.gid, name: target.name, ratio: target.ratio, desc: target.desc,
-                  fetchImpl: fetch, baseUrl, ua: UA,
-                  onLog: input?.magpie?.log,
-                })
-                healKey = healed.ok ? healed.key : null
-                if (!healed.ok) input?.magpie?.log?.(`key 失效且无法自动重建：${healed.reason}`)
+              res = await fetch(request, { ...init, body, headers: useHeaders })
+
+              // 429/5xx：同组退避一次再试。中转站被限流是常事，
+              // 一次重试能救掉大部分偶发失败，比让用户看到红字强。
+              if (res.status === 429 || res.status >= 500) {
+                const wait = retryDelayMs(res)
+                await res.body?.cancel?.()
+                input?.magpie?.log?.(`上游返回 HTTP ${res.status}，${wait} 毫秒后重试一次`)
+                await sleep(wait)
+                res = await fetch(request, { ...init, body, headers: useHeaders })
               }
 
-              if (healKey) {
-                const retryHeaders = new Headers(headers)
-                retryHeaders.set("authorization", `Bearer ${healKey}`)
-                const retry = await fetch(request, { ...init, body, headers: retryHeaders })
-                if (retry.status !== 401) {
-                  input?.magpie?.log?.(`key 已失效，已自动为 ${target.name} 重建一把并继续`)
-                  return explainResponse(retry)
+              // 401：key 可能只是被站点换掉了。重建一把再试，别急着让用户重登。
+              if (res.status === 401 && g.gid && !healed) {
+                healed = true
+                let healKey = cachedHeal(creds.uid, g.gid)
+                if (!healKey) {
+                  const fixed = await rebuildGroupKey({
+                    creds, origin, gid: g.gid, name: g.name, ratio: g.ratio, desc: g.desc,
+                    fetchImpl: fetch, baseUrl, ua: UA, onLog: input?.magpie?.log,
+                  })
+                  healKey = fixed.ok ? fixed.key : null
+                  if (!fixed.ok) input?.magpie?.log?.(`key 失效且无法自动重建：${fixed.reason}`)
                 }
-                await retry.body?.cancel?.()
+                if (healKey) {
+                  await res.body?.cancel?.()
+                  const retryHeaders = new Headers(useHeaders)
+                  retryHeaders.set("authorization", `Bearer ${healKey}`)
+                  res = await fetch(request, { ...init, body, headers: retryHeaders })
+                  if (res.status !== 401) {
+                    input?.magpie?.log?.(`key 已失效，已自动为 ${g.name || "该分组"} 重建一把并继续`)
+                  }
+                }
               }
+
+              if (res.status < 400) return res
+              if (res.status === 401) break
+              if (!SWITCHABLE_STATUS.has(res.status)) break
+              const next = attempts[i + 1]
+              if (!next) break
+              input?.magpie?.log?.(
+                `${g.name || "当前分组"} 走不通（HTTP ${res.status}），换 ${next.name || "下一组"} 再试`,
+              )
+              await res.body?.cancel?.()
             }
 
-            // 自愈也没成：这才是真要重新登录。
-            const detail = await res.clone().text()
-            const err = new Error(`Star API 拒绝了这把 key：${detail.slice(0, 200) || "HTTP 401"}`)
+            if (res && res.status !== 401) return explainResponse(res)
+
+            // 自愈也没成，这才是真要重新登录。
+            const err = new Error(`Star API 拒绝了这把 key：HTTP ${res?.status ?? 401}`)
             err.signIn = "expired"
             throw err
           },
@@ -1524,19 +1535,23 @@ export const StarApiPlugin = async (input, options = {}) => {
             }
           }
 
-          const rows = []
+          // 一个模型只列一条：分组不再塞进 id（magpie 会把 id 当副标题打印，
+          // 塞进去名字就重复了）。每条记下倍率最低的那个分组，用来排序和标注；
+          // 真正走哪一组留给 loader 在请求时按倍率从低到高依次试。
+          const best = new Map()
           for (const g of groupKeys) {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
+            const ratio = Number(g.ratio ?? 0)
             for (const model of live.get(g.gid) ?? g.models ?? []) {
               if (imageOnly?.has(model)) continue
-              // 主标题是模型名，副标题（magpie 把 id 当副标题）是「模型 · 分组说明」。
-              rows.push({ id: modelIdFor(model, String(g.gid ?? g.name)), model, label, ratio: Number(g.ratio ?? 0) })
+              const cur = best.get(model)
+              if (!cur || (ratio || 1e9) < (cur.ratio || 1e9)) best.set(model, { model, label, ratio })
             }
           }
-          // 便宜的排前面：同一个模型会按倍率从低到高连成一片，
-          // 用户第一眼看到的是最划算的那条，而不是 enterprise_1（×1）。
-          rows.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.model.localeCompare(b.model))
-          for (const r of rows) out[r.id] = modelEntry(r.id, r.model, r.ratio, r.label)
+          const rows = [...best.values()].sort(
+            (a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.model.localeCompare(b.model),
+          )
+          for (const r of rows) out[r.model] = modelEntry(r.model, r.model, r.ratio, r.label)
           if (Object.keys(out).length > 0) return out
         }
 
