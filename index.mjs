@@ -66,9 +66,39 @@ function modelEntry(id, name, rate, tag) {
 // 分组的中文说明。/api/user/self/groups 的 desc 比名字有用得多：
 // enterprise_2 → "企业稳定特价分组"、gpt-plus → "plus号池，价格便宜，但是容易拉闸"。
 // 站点自己写得很直白，直接拿来当标签；没有 desc 才退回名字。
+// 站点这 23 个分组的说明（取自 /api/user/self/groups 的 desc，人工压成一行）。
+// 面板一时连不上时（例如 IP 被风控临时禁掉、或老登录态没存 desc）就按这张表显示中文，
+// 免得列表里冒出一排 enterprise_2 —— 那串东西对用户没有任何意义。
+const GROUP_LABELS = {
+  enterprise_1: "企业定制专用",
+  enterprise_2: "企业稳定特价",
+  enterprise_3: "企业高稳定性保障",
+  enterprise_4: "高稳定官key",
+  enterprise_5: "企业DS官key",
+  enterprise_6: "企业DS性价比",
+  "Claude kiro 正价": "高智力高缓存",
+  "Claude kiro 正价渠道-备用": "高智力备用",
+  "DeepSeek特价": "DeepSeek特价",
+  "GPT Pro尊享": "Pro 专属资源池",
+  "claude max": "CCMax 满血号池",
+  gemini: "gemini",
+  "gpt pro特惠分组": "pro特惠",
+  "gpt 官key": "官key 不降智",
+  "gpt 稳定分组": "team+pro 混合",
+  "gpt-plus": "plus号池",
+  "grok分组": "grok",
+  "grok分组（特惠）": "grok特惠",
+  "【阿里云】国模分组": "阿里云国模",
+  "企业定制套餐分组": "企业套餐",
+  "国模特价": "国模特价",
+  "套餐专用分组": "套餐专用",
+  "生图分组": "生图",
+}
+
 function groupLabel(g) {
   const desc = String(g?.desc ?? "").replace(/\s+/g, " ").trim()
-  let label = desc || String(g?.name ?? "").trim()
+  const name = String(g?.name ?? "").trim()
+  let label = desc || GROUP_LABELS[name] || name
   // 说明是一整句时只留第一段：「plus号池，价格便宜，但是容易拉闸」→「plus号池」。
   // 副标题要能一行读完，长句留给 README。
   if (desc) {

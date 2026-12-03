@@ -687,7 +687,10 @@ test("公共接口缓存：TTL 内命中缓存，过期后重新请求", async (
 
 test("分组标签：优先用站点写的中文说明，没有才退回名字", () => {
   assert.equal(I.groupLabel({ name: "enterprise_2", desc: "企业稳定特价分组" }), "企业稳定特价");
-  assert.equal(I.groupLabel({ name: "gpt-plus", desc: "" }), "gpt-plus");
+  // 面板连不上、老登录态又没存说明时，用内置的对照表兜底，不能把 enterprise_2 摆给用户看
+  assert.equal(I.groupLabel({ name: "gpt-plus", desc: "" }), "plus号池");
+  assert.equal(I.groupLabel({ name: "enterprise_2", desc: "" }), "企业稳定特价");
+  assert.equal(I.groupLabel({ name: "没见过的分组", desc: "" }), "没见过的");
   assert.equal(I.groupLabel({ name: "生图分组" }), "生图");
 });
 
