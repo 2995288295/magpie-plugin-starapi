@@ -51,11 +51,15 @@ const SEED_MODELS = [
 // 小工具
 // ---------------------------------------------------------------------------
 
-function modelEntry(id, name, rate) {
+function modelEntry(id, name, rate, tag) {
   const out = { id, name: name || id, limit: { ...LIMIT }, tool_call: true, reasoning: true }
   // 倍率交给 magpie 自己的 rate 徽章，不再拼进名字里——0 表示没有倍率，不是免费。
   const n = Number(rate)
   if (Number.isFinite(n) && n > 0) out.rate = n
+  // 分组说明放 tag（模型负载旁，最多 16 字），不再塞进 id：
+  // id 会被当副标题原样打出来，塞进去模型名就重复一次。
+  const t = String(tag ?? "").trim().slice(0, 16)
+  if (t) out.tag = t
   return out
 }
 
@@ -573,9 +577,26 @@ function joinModelId(model, gid) {
 // 模型 id 同时是要显示给用户的副标题，所以写成「模型 · 分组说明」这种能看的样子：
 // `gpt-6.2-astra · 企业稳定特价分组`。分隔符用 " · "，模型名里不会有它。
 const LABEL_SEP = " · "
+const AT_SEP = "@"
 
-function modelIdFor(model, label) {
-  return label ? `${model}${LABEL_SEP}${label}` : model
+// id 必须同时带模型名和分组（magpie 按 id 路由），但 id 会被当副标题原样显示。
+// 所以只留最短的分组号：gpt-6.2-astra@enterprise_2。
+// 中文分组名走 tag，界面在负载旁边显示，不再重复模型名。
+function modelIdFor(model, gid) {
+  return gid ? `${model}${AT_SEP}${gid}` : model
+}
+
+// 从 `模型@分组号` 里拆开。只认 groupKeys 里真有的分组号，模型名里自带 @ 也不会切错。
+function parseAtModelId(id, groupKeys) {
+  const raw = String(id ?? "")
+  const at = raw.lastIndexOf(AT_SEP)
+  if (at <= 0 || at === raw.length - 1) return null
+  const model = raw.slice(0, at)
+  const gid = raw.slice(at + AT_SEP.length)
+  const hit = (Array.isArray(groupKeys) ? groupKeys : []).find(
+    (g) => String(g?.gid ?? g?.name ?? "") === gid,
+  )
+  return hit ? { model, gid } : null
 }
 
 // label → 分组。列表和路由两边必须用同一套说明字，否则解析不出来。
@@ -975,6 +996,7 @@ export const _internal = {
   retryDelayMs,
   codeOf,
   modelIdFor,
+  parseAtModelId,
   probeModels,
   liveModelsOf,
   healForList,
@@ -1229,7 +1251,11 @@ export const StarApiPlugin = async (input, options = {}) => {
             let body = init?.body
             let explicitGroup = false
             let gidOfUsed = ""
-            const maybeHasGroup = typeof body === "string" && (body.includes(LABEL_SEP) || body.includes(GROUP_SEP))
+            const atHint =
+              typeof body === "string" &&
+              groupKeys.some((g) => body.includes(`${AT_SEP}${String(g.gid ?? g.name)}`))
+            const maybeHasGroup =
+              typeof body === "string" && (atHint || body.includes(LABEL_SEP) || body.includes(GROUP_SEP))
             if (maybeHasGroup) {
               try {
                 const parsed = JSON.parse(body)
@@ -1239,7 +1265,7 @@ export const StarApiPlugin = async (input, options = {}) => {
                   const needDesc = groupKeys.some((g) => !String(g?.desc ?? "").trim())
                   labelMap = labelMapOf(groupKeys, needDesc ? await groupDescriptions(creds, origin) : null)
                 }
-                const { model, gid } = parseModelId(parsed?.model, labelMap)
+                const { model, gid } = parseAtModelId(parsed?.model, groupKeys) ?? parseModelId(parsed?.model, labelMap)
                 if (gid) {
                   explicitGroup = true
                   gidOfUsed = gid
@@ -1504,13 +1530,13 @@ export const StarApiPlugin = async (input, options = {}) => {
             for (const model of live.get(g.gid) ?? g.models ?? []) {
               if (imageOnly?.has(model)) continue
               // 主标题是模型名，副标题（magpie 把 id 当副标题）是「模型 · 分组说明」。
-              rows.push({ id: modelIdFor(model, label), model, ratio: Number(g.ratio ?? 0) })
+              rows.push({ id: modelIdFor(model, String(g.gid ?? g.name)), model, label, ratio: Number(g.ratio ?? 0) })
             }
           }
           // 便宜的排前面：同一个模型会按倍率从低到高连成一片，
           // 用户第一眼看到的是最划算的那条，而不是 enterprise_1（×1）。
-          rows.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.id.localeCompare(b.id))
-          for (const r of rows) out[r.id] = modelEntry(r.id, r.model, r.ratio)
+          rows.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.model.localeCompare(b.model))
+          for (const r of rows) out[r.id] = modelEntry(r.id, r.model, r.ratio, r.label)
           if (Object.keys(out).length > 0) return out
         }
 

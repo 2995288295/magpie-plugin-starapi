@@ -172,16 +172,16 @@ magpie plugin login starapi
 
 ## 按分组选模型
 
-模型列表长这样：
+模型列表长这样（按倍率从低到高排，越往上是越便宜的分组）：
 
 ```
-enterprise_2 ×0.18 · gpt-6-astra
-enterprise_2 ×0.18 · gpt-5.6-sol
-enterprise_3 ×0.3  · gpt-6-astra
-enterprise_5 ×0.55 · deepseek-flash
+gpt-6.2-astra@enterprise_2       0.18×   企业稳定特价
+gpt-6.2-sol@enterprise_2         0.18×   企业稳定特价
+gpt-6.2-astra@enterprise_6       0.28×   企业DS性价比
+gpt-6.2-astra@enterprise_1       1×      企业定制专用
 ```
 
-分组名在最前面，同一分组的模型自然聚在一起；倍率跟着分组名，一眼能看出便宜贵。
+主标题是模型名，`@` 后面是分组号，倍率和中文分组名由 magpie 的徽章与 tag 显示。
 
 **选哪一条，就走哪一条所属分组的 key。** 这不是标注，是真正的路由。
 
@@ -191,13 +191,18 @@ enterprise_5 ×0.55 · deepseek-flash
 
 所以要「选分组」就必须「有一把属于那个分组的 key」。插件在浏览器登录时把这一步做了：给账号每个分组各建一把 `magpie <分组名>` 的 key，问出该分组当前有哪些模型，能跑出模型的留下，跑不出的当场删掉。
 
-模型条目的 id 写成「模型 · 分组说明」，比如 `gpt-6.2-astra · 企业稳定特价`：
-magpie 会把 id 当副标题显示，所以这里不放路由用的短码。`loader` 按说明字反查分组，
-剥掉说明、换成该分组那把 key。实测：
+模型条目的 id 写成 `模型@分组号`，比如 `gpt-6.2-astra@enterprise_2`。
+
+**为什么不把中文分组名写进 id**：magpie 把 id 当副标题原样打印出来，
+写进去模型名就会在标题和副标题各出现一次（`gpt-6.2-astra` / `gpt-6.2-astra · 企业稳定特价`）。
+所以中文名改成走 `tag`（显示在模型负载旁边，最多 16 字），id 只留路由需要的最小信息。
+
+`loader` 按 `@` 拆回模型名与分组号，换成该分组那把 key。实测：
 
 ```
-gpt-6.2-astra · 企业高稳定性保障  → 200，上游收到的模型名是 gpt-6.2-astra
-gpt-6.2-astra#g:enterprise_3     → 200（老格式仍然认）
+gpt-6.2-astra@enterprise_2     → 200，上游收到的模型名是 gpt-6.2-astra
+gpt-6.2-astra · 企业稳定特价    → 200（0.9.0 之前的老格式仍然认）
+gpt-6.2-astra#g:enterprise_3   → 200（更老的格式也认）
 ```
 
 分组说明来自 `/api/user/self/groups` 的 `desc` 字段，站点写得很直白：`enterprise_2`

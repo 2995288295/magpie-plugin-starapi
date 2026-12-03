@@ -706,8 +706,8 @@ test("模型条目：倍率走 rate 字段，0 和 NaN 不写", () => {
   assert.equal(I.modelEntry("m#g:2", "m · x", 0.18).name, "m · 企业稳定特价分组".replace("企业稳定特价分组", "x"));
 });
 
-test("模型 id 用可读的「模型 · 分组说明」，不再带 #g: 后缀", () => {
-  assert.equal(I.modelIdFor("gpt-6.2-astra", "企业稳定特价"), "gpt-6.2-astra · 企业稳定特价");
+test("模型 id 用「模型@分组号」，不再把中文说明塞进去（否则副标题重复模型名）", () => {
+  assert.equal(I.modelIdFor("gpt-6.2-astra", "enterprise_2"), "gpt-6.2-astra@enterprise_2");
   assert.equal(I.modelIdFor("gpt-6.2-astra", ""), "gpt-6.2-astra");
 });
 
@@ -873,4 +873,22 @@ test("loader：重试后仍失败，把英文报错换成中文", async () => {
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("新的模型 id：模型@分组号，分组中文名走 tag", () => {
+  const groups = [{ gid: "enterprise_2", name: "enterprise_2" }];
+  assert.equal(I.modelIdFor("gpt-6.2-astra", "enterprise_2"), "gpt-6.2-astra@enterprise_2");
+  assert.deepEqual(I.parseAtModelId("gpt-6.2-astra@enterprise_2", groups), {
+    model: "gpt-6.2-astra",
+    gid: "enterprise_2",
+  });
+  // 分组号不认识的不能瞎切：模型名里本来就可能有 @
+  assert.equal(I.parseAtModelId("org/model@beta", groups), null);
+  assert.equal(I.parseAtModelId("gpt-6.2-astra", groups), null);
+
+  const label = I.groupLabel({ name: "enterprise_2", desc: "企业稳定特价分组" });
+  const e = I.modelEntry("gpt-6.2-astra@enterprise_2", "gpt-6.2-astra", 0.18, label);
+  assert.equal(e.name, "gpt-6.2-astra", "主标题只有模型名");
+  assert.equal(e.tag, "企业稳定特价", "tag 去掉「分组」二字并截到 16 字");
+  assert.equal(e.rate, 0.18);
 });
