@@ -1037,3 +1037,51 @@ test("expandGroups 打开后按分组展开，同一个模型列出多条", asyn
     I.clearMemos()
   }
 });
+
+test("跑通过的模型排前面，失败的沉底", () => {
+  const uid = "rank-test-" + Math.random();
+  assert.equal(I.modelRank(uid, "a"), 1, "没试过的是中间档");
+  I.noteModelHealth(uid, "b", true);
+  I.noteModelHealth(uid, "c", false);
+  assert.equal(I.modelRank(uid, "b"), 0);
+  assert.equal(I.modelRank(uid, "c"), 2);
+  // 之后再成功一次，失败记录就清掉
+  I.noteModelHealth(uid, "c", true);
+  assert.equal(I.modelRank(uid, "c"), 0);
+});
+
+test("列表排序：活着的排在便宜的但没试过的前面", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    const json = (b) => new Response(JSON.stringify(b), { status: 200 })
+    if (u.includes("/api/user/self/groups")) return json({ success: true, data: {} })
+    if (u.includes("/api/pricing")) return json({ data: [] })
+    if (u.includes("/v1/models")) return json({ data: [] })
+    return json({ success: true })
+  }
+  try {
+    I.clearMemos()
+    const uid = "sort-" + Math.random()
+    // 便宜但没人验过的模型 vs 贵一点但刚跑通过的
+    I.noteModelHealth(uid, "just-worked", true)
+    const plugin = await StarApiPlugin({ magpie: { log: () => {} } })
+    const out = await plugin.provider.models({}, {
+      auth: {
+        key: "sk-a",
+        metadata: {
+          cookie: "session=x",
+          uid,
+          groupKeys: [
+            { gid: "e2", name: "enterprise_2", ratio: 0.18, key: "sk-2", models: ["cheap-untried"] },
+            { gid: "e4", name: "enterprise_4", ratio: 0.5, key: "sk-4", models: ["just-worked"] },
+          ],
+        },
+      },
+    })
+    assert.deepEqual(Object.keys(out), ["just-worked", "cheap-untried"])
+  } finally {
+    globalThis.fetch = realFetch
+    I.clearMemos()
+  }
+});

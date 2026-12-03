@@ -796,6 +796,37 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 为省一次重建冒这个险不值。30 分钟内同一分组只修一次。
 const healingNow = new Set()
 
+// 哪个模型最近真的跑通过。/v1/models 只说明「这个分组配了这个模型」，
+// 渠道挂没挂只有真发一次才知道（实测 gpt-6-luna 在 enterprise_1 就是配了但没渠道）。
+// 所以记下最近的成功/失败，列表把活着的那批往前排：点开选择框第一个就能用。
+const modelHealth = new Map()
+const HEALTH_KEEP = 6 * 60 * 60_000
+
+function healthKey(uid, model) {
+  return `${String(uid ?? "")}:${String(model ?? "")}`
+}
+
+function noteModelHealth(uid, model, ok) {
+  const model_ = String(model ?? "").trim()
+  if (!model_ || model_ === "undefined") return
+  const now = Date.now()
+  const prev = modelHealth.get(healthKey(uid, model_)) ?? { ok: 0, fail: 0 }
+  modelHealth.set(healthKey(uid, model_), {
+    ok: ok ? now : prev.ok,
+    fail: ok ? 0 : now,
+  })
+}
+
+// 0 = 最近跑通过，1 = 没试过，2 = 最近失败过
+function modelRank(uid, model) {
+  const h = modelHealth.get(healthKey(uid, model))
+  if (!h) return 1
+  const now = Date.now()
+  if (h.ok && now - h.ok < HEALTH_KEEP) return 0
+  if (h.fail && now - h.fail < HEALTH_KEEP) return 2
+  return 1
+}
+
 async function healForList(g, creds, origin, log) {
   const id = healKeyId(creds?.uid, g?.gid ?? g?.name)
   const seen = healedKeys.get(id)
@@ -1146,6 +1177,8 @@ async function waitProbes() {
 
 export const _internal = {
   VERSION,
+  noteModelHealth,
+  modelRank,
   syncAllGroups,
   waitProbes,
   authorizedGroups,
@@ -1420,10 +1453,12 @@ export const StarApiPlugin = async (input, options = {}) => {
             // 仍然认，那种情况只走用户指定的那一组，不自作主张换。
             let body = init?.body
             let plan = []
+            let requestedModel = ""
             if (typeof body === "string" && groupKeys.length > 0) {
               try {
                 const parsed = JSON.parse(body)
                 const id = String(parsed?.model ?? "")
+                requestedModel = id
                 const legacy =
                   id.includes(AT_SEP) || id.includes(LABEL_SEP) || id.includes(GROUP_SEP)
                     ? parseAtModelId(id, groupKeys) ??
@@ -1440,6 +1475,7 @@ export const StarApiPlugin = async (input, options = {}) => {
                 if (legacy?.gid) {
                   const hit = groupKeys.find((g) => String(g.gid) === String(legacy.gid))
                   parsed.model = legacy.model
+                  requestedModel = legacy.model
                   body = JSON.stringify(parsed)
                   plan = [
                     {
@@ -1518,11 +1554,18 @@ export const StarApiPlugin = async (input, options = {}) => {
                 }
               }
 
-              if (res.status < 400) return res
+              if (res.status < 400) {
+                noteModelHealth(creds.uid, requestedModel, true)
+                return res
+              }
               if (res.status === 401) break
               if (!SWITCHABLE_STATUS.has(res.status)) break
               const next = attempts[i + 1]
-              if (!next) break
+              if (!next) {
+                // 所有分组都试完了：记下来，让这个模型下次排到后面去
+                noteModelHealth(creds.uid, requestedModel, false)
+                break
+              }
               input?.magpie?.log?.(
                 `${g.name || "当前分组"} 走不通（HTTP ${res.status}），换 ${next.name || "下一组"} 再试`,
               )
@@ -1714,7 +1757,12 @@ export const StarApiPlugin = async (input, options = {}) => {
                 wide.push({ model, label, ratio })
               }
             }
-            wide.sort((a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.model.localeCompare(b.model))
+            wide.sort(
+              (a, b) =>
+                modelRank(creds.uid, a.model) - modelRank(creds.uid, b.model) ||
+                (a.ratio || 1e9) - (b.ratio || 1e9) ||
+                a.model.localeCompare(b.model),
+            )
             for (const r of wide) {
               const id = `${r.model}${LABEL_SEP}${r.label}`
               out[id] = modelEntry(id, r.model, r.ratio)
@@ -1732,8 +1780,12 @@ export const StarApiPlugin = async (input, options = {}) => {
               if (!cur || (ratio || 1e9) < (cur.ratio || 1e9)) best.set(model, { model, label, ratio })
             }
           }
+          // 排序：最近跑通过的在前，没试过的居中，最近失败的沉底；同档内按倍率。
           const rows = [...best.values()].sort(
-            (a, b) => (a.ratio || 1e9) - (b.ratio || 1e9) || a.model.localeCompare(b.model),
+            (a, b) =>
+              modelRank(creds.uid, a.model) - modelRank(creds.uid, b.model) ||
+              (a.ratio || 1e9) - (b.ratio || 1e9) ||
+              a.model.localeCompare(b.model),
           )
           for (const r of rows) out[r.model] = modelEntry(r.model, r.model, r.ratio, r.label)
           if (Object.keys(out).length > 0) return out
