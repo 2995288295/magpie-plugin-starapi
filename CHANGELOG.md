@@ -7,6 +7,16 @@
 
 （暂无）
 
+## [0.6.1] - 2026-12-03
+
+### Changed
+
+- 发布到 npm（`magpie-plugin-starapi`），`repository` 指向本仓库，magpie 从 npm 安装。0.6.0 与 0.6.1 内容相同，前者是在 2FA 启用前留下的版本，`latest` 已指向 0.6.1。
+
+### Added
+
+- `docs/registry-entry.json` 与 `scripts/registry-pr.mjs`：社区 registry 条目与提 PR 的脚本。
+
 ## [0.6.0] - 2026-12-03
 
 ### Changed

@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-starapi",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "magpie provider plugin: Star API（飓星API / token.stellaisle.com）中转站，OpenAI 兼容对话、模型自动发现、钱包额度与每日自动签到",
   "type": "module",
   "main": "./index.mjs",
@@ -21,7 +21,7 @@
     "magpie-plugin"
   ],
   "license": "MIT",
-  "author": "2995288295",
+  "author": "kimihuang",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/2995288295/magpie-plugin-starapi.git"
