@@ -594,6 +594,11 @@ const GROUP_SEP = "#g:"
 // 400（请求本身错）、401（登录态）、402（余额）换组也没用，直接给用户看。
 const SWITCHABLE_STATUS = new Set([403, 404, 409, 429, 500, 502, 503, 504])
 
+// 生图模型混在聊天列表里会被当文本模型用，调下去只会 400。
+// 正常靠 /api/pricing 的 supported_endpoint_types 判断，但那个接口连不上时
+// （限流、IP 被风控禁掉）过滤会静默失效，所以站点已知的两个写死兜底。
+const IMAGE_ONLY_FALLBACK = new Set(["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"])
+
 function splitModelId(id) {
   const raw = String(id ?? "")
   const at = raw.lastIndexOf(GROUP_SEP)
@@ -1573,7 +1578,7 @@ export const StarApiPlugin = async (input, options = {}) => {
             const label = groupLabel({ name: g.name, desc: g.desc || descMap?.get(g.name) || "" })
             const ratio = Number(g.ratio ?? 0)
             for (const model of live.get(g.gid) ?? g.models ?? []) {
-              if (imageOnly?.has(model)) continue
+              if (imageOnly?.has(model) || IMAGE_ONLY_FALLBACK.has(model)) continue
               const cur = best.get(model)
               if (!cur || (ratio || 1e9) < (cur.ratio || 1e9)) best.set(model, { model, label, ratio })
             }
